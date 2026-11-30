@@ -91,7 +91,7 @@ This is a URI naming contract, not SPIRE/node attestation.
 
 The host configuration generator owns the application's native TLS and
 authenticator fields. The certificate profiles own issuance, role-specific
-mounts, durable PEM delivery and startup gates. The two sides agree on stable
+mounts and durable PEM delivery. The two sides agree on stable
 `<mountPath>/current` paths; generated configuration contains paths, not private
 key contents. Managed server profiles also configure file-policy paths and
 polling through the environment, as described under [gateway policy](#gateway-policy).
@@ -148,13 +148,16 @@ identity, DNS SANs, EKU, chain and validity, fsyncs complete files/directories a
 atomically switches `current`. Directories are `0700`, files `0600`. Invalid or
 unavailable replacement material leaves the previous generation intact.
 
-Its readiness probe validates the installed generation, including the delivered
-`ca.crt` and its agreement with the independent trust projection. The exporter
-uses `--check --writer-readiness`: it holds the role's publication lock while
-validating `current` and then syncing its parent directory. A busy lock or a
-failed sync returns not ready. A later probe can confirm the same switch after
-storage recovers; it does not roll back `current`. Consumer startup uses plain
-`--check`, which validates the pinned generation without locking or syncing.
+Its readiness probe runs every 30 seconds and validates the installed generation,
+including the delivered `ca.crt` and its agreement with the independent trust
+projection. The exporter uses `--check --writer-readiness`: it holds the role's
+publication lock while validating `current` and then syncing its parent
+directory. A busy lock or a failed sync returns not ready. A later probe can
+confirm the same switch after storage recovers; it does not roll back `current`.
+
+The gateway loads its TLS files at startup and rejects unusable key pairs. A
+pair outside its validity interval can load, but is not selected for a TLS
+handshake. The gateway and its peers enforce the native TLS handshake checks.
 
 Creating or updating the TLS delivery template waits for Certificate Ready at its
 current generation; an existing writer keeps its previous template while
@@ -284,11 +287,11 @@ Kubelet projection, writer polling and gateway polling each add delay; there is
 no guaranteed end-to-end deadline. Check authorization on each serving endpoint
 when confirming a revocation.
 
-The gateway's read-only `policy-sync --check` startup gate checks that local
-identity and permission files are readable; the gateway validates their contents.
-The last delivered files support startup without Kubernetes or a running writer,
-even when the controller has newer undelivered data. Recovery uses these files;
-restoring an older filesystem backup can restore older grants.
+The gateway loads and validates the local identity and permission files before
+serving requests. If it cannot read or parse either file, startup fails. The last
+delivered files support startup without Kubernetes or a running writer, even when
+the controller has newer undelivered data. Restoring an older filesystem backup
+can restore older grants.
 
 `autoSync: false` prevents controller policy writes and `stop: true` freezes
 reconciliation. A running writer can still deliver an already-published bundle.

@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 
@@ -141,29 +140,8 @@ func TestManagedCertificatesWaitForIssuanceAndDelivery(t *testing.T) {
 		t.Fatal("consumer has no persistent credential mount")
 	}
 	consumer := &deployments.Items[0]
-	var gate *corev1.Container
-	for i := range consumer.Spec.Template.Spec.InitContainers {
-		if consumer.Spec.Template.Spec.InitContainers[i].Name == "yanet-credential-gateway-check" {
-			gate = &consumer.Spec.Template.Spec.InitContainers[i]
-		}
-	}
-	if gate == nil {
-		t.Fatal("applied gateway lost the offline credential startup gate")
-	}
-	for _, arg := range []string{"--check", "--destination=/persist", "--trust=/persist/current/ca.crt"} {
-		if !slices.Contains(gate.Args, arg) {
-			t.Fatalf("applied gateway gate is missing %q: %v", arg, gate.Args)
-		}
-	}
-	if len(gate.VolumeMounts) != 1 || !gate.VolumeMounts[0].ReadOnly ||
-		gate.VolumeMounts[0].Name != "yanet-credential-gateway" || gate.VolumeMounts[0].MountPath != "/persist" {
-		t.Fatalf("gateway startup gate must use only its read-only durable credentials: %+v", gate.VolumeMounts)
-	}
-	policyGate := slices.IndexFunc(consumer.Spec.Template.Spec.InitContainers, func(c corev1.Container) bool {
-		return c.Name == "yanet-policy-gateway-check"
-	})
-	if policyGate < 0 || !slices.Equal(consumer.Spec.Template.Spec.InitContainers[policyGate].Args, []string{"policy-sync", "--check"}) {
-		t.Fatal("applied gateway lost its independent offline policy gate")
+	if !manifests.OnlinePolicyTargets(consumer)["controlplane"] {
+		t.Fatal("applied gateway cannot load policy from its read-only local mount")
 	}
 	consumerVersion := deployments.Items[0].ResourceVersion
 	// A pending renewal keeps the existing working consumer, including its version.

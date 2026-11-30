@@ -50,13 +50,6 @@ func ConfigureCertificates(d *appsv1.Deployment, ctx BuildContext) error {
 			containerName = scopedOperatorName(p.Component, p.Container)
 		}
 		pod := &d.Spec.Template.Spec
-		for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
-			for _, container := range containers {
-				if container.Name == "yanet-credential-"+p.Name+"-check" {
-					return fmt.Errorf("patch conflicts with certificate profile %q startup gate", p.Name)
-				}
-			}
-		}
 		var target *corev1.Container
 		for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
 			for i := range containers {
@@ -154,9 +147,6 @@ func BuildCertificatePlan(ctx BuildContext, workloads []*appsv1.Deployment, enab
 			dns = append(dns, value)
 			args = append(args, "--dns="+value)
 		}
-		if p.Usage == "server" {
-			configureServerCredentialGate(ctx, workloads, p, args)
-		}
 		group := ctx.Certificates.IssuerRef.Group
 		if group == "" {
 			group = "cert-manager.io"
@@ -193,7 +183,7 @@ func BuildCertificatePlan(ctx BuildContext, workloads []*appsv1.Deployment, enab
 			Command: []string{"/manager"}, Args: args,
 			SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: helpers.PtrFalse(), ReadOnlyRootFilesystem: helpers.PtrTrue(), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
 			VolumeMounts:    []corev1.VolumeMount{{Name: secretVolume, MountPath: "/source", ReadOnly: true}, {Name: "trust", MountPath: "/trust", ReadOnly: true}, {Name: outputVolume, MountPath: "/persist"}},
-			ReadinessProbe:  &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: append(append([]string{"/manager"}, args...), "--check", "--writer-readiness")}}, PeriodSeconds: 10, TimeoutSeconds: 5},
+			ReadinessProbe:  &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: append(append([]string{"/manager"}, args...), "--check", "--writer-readiness")}}, PeriodSeconds: 30, TimeoutSeconds: 5},
 		})
 	}
 	if len(plan.Certificates) == 0 {
@@ -224,40 +214,6 @@ func GatewayAccounts(spec *api.CertificateManagementSpec, namespace, epoch, node
 		accounts = append(accounts, credentials.GatewayAccount(account))
 	}
 	return accounts
-}
-
-// The credential gate checks TLS on startup. Policy has its own gate and store.
-func configureServerCredentialGate(ctx BuildContext, workloads []*appsv1.Deployment, profile api.CertificateProfile, args []string) {
-	volumeName := pemVolumePrefix + profile.Name
-	for _, workload := range workloads {
-		for _, volume := range workload.Spec.Template.Spec.Volumes {
-			if volume.Name != volumeName {
-				continue
-			}
-			checkArgs := append([]string{}, args...)
-			checkArgs = append(checkArgs, "--destination=/persist", "--trust=/persist/current/ca.crt", "--check")
-			gate := corev1.Container{
-				Name: "yanet-credential-" + profile.Name + "-check", Image: ctx.Certificates.ExporterImage, ImagePullPolicy: ctx.PullPolicy,
-				Command: []string{"/manager"}, Args: checkArgs,
-				SecurityContext: &corev1.SecurityContext{RunAsUser: ptr[int64](0), RunAsGroup: ptr[int64](0), RunAsNonRoot: helpers.PtrFalse(), AllowPrivilegeEscalation: helpers.PtrFalse(), ReadOnlyRootFilesystem: helpers.PtrTrue(), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
-				VolumeMounts:    []corev1.VolumeMount{{Name: volumeName, MountPath: "/persist", ReadOnly: true}},
-			}
-			containers := &workload.Spec.Template.Spec.InitContainers
-			index := -1
-			for i := range *containers {
-				if (*containers)[i].Name == gate.Name {
-					index = i
-					break
-				}
-			}
-			if index >= 0 {
-				(*containers)[index] = gate
-			} else {
-				*containers = append([]corev1.Container{gate}, (*containers)...)
-			}
-			break
-		}
-	}
 }
 
 func ptr[T any](value T) *T { return &value }

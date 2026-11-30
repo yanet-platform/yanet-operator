@@ -147,7 +147,7 @@ func TestManagedCertificatesDrainDespiteCertificateFailure(t *testing.T) {
 				consumerReplicas = 1
 			}
 			if *consumer.Spec.Replicas != consumerReplicas || !reflect.DeepEqual(consumer.Spec.Template, consumerBefore.Spec.Template) {
-				t.Fatal("drain replaced a supported policy gate or violated replica controls")
+				t.Fatal("drain changed the consumer template or violated replica controls")
 			}
 			got := &appsv1.Deployment{}
 			err = r.Get(ctx, client.ObjectKeyFromObject(d), got)
@@ -177,7 +177,6 @@ func TestManagedCertificatesDrainDespiteCertificateFailure(t *testing.T) {
 
 func TestManagedCertificatesFinalPodPreflightBeforeWrites(t *testing.T) {
 	for _, tc := range []struct{ name, patch, want string }{
-		{"gate-name", `{"spec":{"template":{"spec":{"containers":[{"name":"yanet-credential-gateway-check","image":"example.test/sidecar:v1"}]}}}}`, "startup gate"},
 		{"mount-path", `{"spec":{"template":{"spec":{"containers":[{"name":"controlplane","volumeMounts":[{"name":"extra","mountPath":"/fixture"},{"name":"other","mountPath":"/fixture"},{"$patch":"replace"}]}],"volumes":[{"name":"extra","emptyDir":{}},{"name":"other","emptyDir":{}}]}}}}`, `duplicate volumeMount mountPath "/fixture"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
