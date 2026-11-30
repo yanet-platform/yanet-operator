@@ -15,7 +15,8 @@ func main() {
 	if len(os.Args) < 2 || os.Args[1] != "credential-sync" {
 		// Replace this process so the controller and policy sync keep PID 1
 		// and receive signals exactly as before.
-		if err := syscall.Exec("/manager-controller", os.Args, os.Environ()); err != nil { // #nosec G204 G702 -- Fixed image binary; forward the original launch arguments without a shell or PATH lookup.
+		//nolint:gosec // G204: fixed image binary; no shell or PATH lookup.
+		if err := syscall.Exec("/manager-controller", os.Args, os.Environ()); err != nil { // #nosec G204 G702 -- Only the original launch inputs are forwarded.
 			fmt.Fprintln(os.Stderr, "manager startup failed:", err)
 			os.Exit(1)
 		}
