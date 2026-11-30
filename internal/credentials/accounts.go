@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	api "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/gatewayaccount"
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
 )
@@ -66,10 +66,10 @@ func accountFiles(accounts []GatewayAccount) (map[string][]byte, error) {
 	for _, account := range accounts {
 		uri, err := url.Parse(account.Username)
 		workload := err == nil && uri.Scheme == "spiffe" && uri.Host != "" && uri.User == nil && uri.RawQuery == "" && uri.Fragment == ""
-		if (!workload && !api.ValidGatewayUsername(account.Username)) || seen[account.Username] {
+		if (!workload && !gatewayaccount.ValidUsername(account.Username)) || seen[account.Username] {
 			return nil, fmt.Errorf("gateway accounts require unique SPIFFE or local usernames")
 		}
-		if err := api.ValidateGatewayPermissions(account.Permissions); err != nil {
+		if err := gatewayaccount.ValidatePermissions(account.Permissions); err != nil {
 			return nil, err
 		}
 		seen[account.Username] = true
