@@ -1,7 +1,6 @@
 package manifests
 
 import (
-	"context"
 	"fmt"
 	"reflect"
 	"slices"
@@ -12,7 +11,6 @@ import (
 	"github.com/yanet-platform/yanet-operator/internal/helpers"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -78,71 +76,6 @@ func TestCertificateDeliveryAllowsIndependentMissingLeafSources(t *testing.T) {
 		if container.ReadinessProbe == nil || container.ReadinessProbe.Exec == nil || !slices.Contains(container.ReadinessProbe.Exec.Command, "--check") || !slices.Contains(container.ReadinessProbe.Exec.Command, "--writer-readiness") {
 			t.Fatalf("publisher lost durable installed credential readiness: %+v", container)
 		}
-	}
-	gates := 0
-	for _, workload := range workloads {
-		for _, gate := range workload.Spec.Template.Spec.InitContainers {
-			if gate.Name != "yanet-credential-gateway-check" {
-				continue
-			}
-			gates++
-			if !slices.Contains(gate.Args, "--check") || slices.Contains(gate.Args, "--writer-readiness") {
-				t.Fatalf("startup gate no longer uses the read-only check: %+v", gate)
-			}
-		}
-	}
-	if gates == 0 {
-		t.Fatal("missing gateway startup gate")
-	}
-}
-
-func TestCertificateReservedGateNamesFailRendering(t *testing.T) {
-	for _, field := range []string{"containers", "initContainers"} {
-		t.Run(field, func(t *testing.T) {
-			ctx := certificateBuildContext()
-			patch := api.NamedPatch{Name: "collision"}
-			patch.Patch.Raw = []byte(fmt.Sprintf(`{"spec":{"template":{"spec":{%q:[{"name":"yanet-credential-gateway-check","image":"example.test/setup:v1"}]}}}}`, field))
-			config := &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: api.YanetConfigSpec{
-				Components: api.ComponentsSpec{
-					Controlplane: api.ControlplaneSpec{Image: api.ImageRef{Name: "example.test/controlplane"}},
-					Dataplane:    api.DataplaneSpec{Image: api.ImageRef{Name: "example.test/dataplane"}},
-				},
-				Patches: []api.NamedPatch{patch},
-				BoxTypes: []api.BoxType{{Name: "firewall", Components: api.BoxComponents{
-					Controlplane: &api.BoxComponent{Patches: []string{patch.Name}},
-					Dataplane:    &api.BoxDataplane{},
-				}}},
-			}}
-			if _, err := (&api.YanetConfigCustomValidator{}).ValidateCreate(context.Background(), config); err != nil {
-				t.Fatalf("fixture must be an admission-accepted patch: %v", err)
-			}
-			component := &helpers.ResolvedComponent{Kind: helpers.KindControlplane, Name: "controlplane", Enabled: true, Patches: []string{patch.Name}}
-			workloads, err := RenderDeployments(ctx, component, NewPatchRegistry([]api.NamedPatch{patch}))
-			if err == nil || !strings.Contains(err.Error(), "startup gate") || workloads != nil {
-				t.Fatalf("reserved %s gate must fail preflight, got workloads=%v err=%v", field, workloads, err)
-			}
-		})
-	}
-}
-
-func TestCertificateGatePreservesNativeSidecar(t *testing.T) {
-	ctx := certificateBuildContext()
-	ctx.Certificates.Profiles[0].Component = "worker"
-	ctx.Certificates.Profiles[0].Container = "worker"
-	config, component := manifestPlacementConfig(t)
-	workloads, err := RenderDeployments(ctx, component, NewPatchRegistry(config.Patches))
-	if err != nil {
-		t.Fatal(err)
-	}
-	BuildCertificatePlan(ctx, workloads, true)
-	if err := ValidateComposedPod(workloads[0]); err != nil {
-		t.Fatal(err)
-	}
-	containers := workloads[0].Spec.Template.Spec.InitContainers
-	if len(containers) != 5 || containers[0].Name != "yanet-credential-gateway-check" || containers[0].RestartPolicy != nil ||
-		containers[1].Name != "yanet-policy-gateway-check" || containers[1].RestartPolicy != nil ||
-		containers[3].Name != scopedOperatorName("worker", "worker") || containers[3].RestartPolicy == nil || *containers[3].RestartPolicy != corev1.ContainerRestartPolicyAlways {
-		t.Fatalf("startup gate changed native sidecar composition: %+v", containers)
 	}
 }
 

@@ -188,7 +188,7 @@ transport configuration.
 With a managed controlplane server certificate profile, the same reserved gRPC
 port is assigned through `YANET_GATEWAY_SERVER_GRPC_TLS_ENDPOINT` and the plaintext
 gRPC endpoint is cleared. Native key-pair/authentication configuration stays in
-the host file. UID-bound gateway account policy and its offline startup gate are
+the host file. UID-bound gateway account policy and offline loading are
 described in [MANAGED_CERTIFICATES.md](MANAGED_CERTIFICATES.md).
 Every managed gateway uses independent file-policy polling. A stable per-Node
 ConfigMap feeds `policy-sync`, which replaces public identity, permission and

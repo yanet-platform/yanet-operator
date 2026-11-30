@@ -83,7 +83,6 @@ func buildPolicyDelivery(ctx BuildContext, enabled bool) *appsv1.Deployment {
 
 func configureOnlinePolicyMount(ctx BuildContext, pod *corev1.PodSpec, target *corev1.Container, profile api.CertificateProfile) error {
 	name := policyVolumePrefix + profile.Name
-	gateName := name + "-check"
 	for _, volume := range pod.Volumes {
 		if volume.Name == name {
 			return fmt.Errorf("patch conflicts with managed policy volume %q", name)
@@ -94,9 +93,6 @@ func configureOnlinePolicyMount(ctx BuildContext, pod *corev1.PodSpec, target *c
 	}
 	for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
 		for _, container := range containers {
-			if container.Name == gateName {
-				return fmt.Errorf("patch conflicts with managed policy gate %q", gateName)
-			}
 			for _, mount := range container.VolumeMounts {
 				if mount.Name == name || (container.Name == target.Name && overlapsPolicyMount(mount.MountPath)) {
 					return fmt.Errorf("patch conflicts with managed policy mount for %q", profile.Name)
@@ -133,12 +129,6 @@ func configureOnlinePolicyMount(ctx BuildContext, pod *corev1.PodSpec, target *c
 		Path: policyHostPath(ctx), Type: &directory,
 	}}})
 	target.VolumeMounts = append(target.VolumeMounts, corev1.VolumeMount{Name: name, MountPath: policyMount, ReadOnly: true})
-	pod.InitContainers = append([]corev1.Container{{
-		Name: gateName, Image: ctx.Certificates.ExporterImage, ImagePullPolicy: ctx.PullPolicy,
-		Command: []string{"/manager"}, Args: []string{"policy-sync", "--check"},
-		SecurityContext: policySecurityContext(),
-		VolumeMounts:    []corev1.VolumeMount{{Name: name, MountPath: "/persist", ReadOnly: true}},
-	}}, pod.InitContainers...)
 	return nil
 }
 
@@ -147,8 +137,7 @@ func overlapsPolicyMount(mount string) bool {
 	return mount == "/" || mount == policyMount || strings.HasPrefix(mount, policyMount+"/") || strings.HasPrefix(policyMount, mount+"/")
 }
 
-// OnlinePolicyTargets identifies the runtime containers protected by the
-// managed policy mount, not the init checks that also mount public policy.
+// OnlinePolicyTargets identifies the runtime containers protected by the managed policy mount.
 func OnlinePolicyTargets(deployment *appsv1.Deployment) map[string]bool {
 	targets := map[string]bool{}
 	pod := &deployment.Spec.Template.Spec

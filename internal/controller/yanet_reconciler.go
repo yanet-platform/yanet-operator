@@ -483,7 +483,7 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 			}
 			rc.Enabled = rc.Enabled && installationEnabled
 
-			// Apply the preflighted objects, including local startup gates.
+			// Apply the preflighted workloads.
 			var deployments []*appsv1.Deployment
 			for _, workload := range workloadsByNode[node.Name] {
 				if workload.component.Kind == rc.Kind && workload.component.Name == rc.Name {
