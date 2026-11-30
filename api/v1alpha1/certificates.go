@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"net/url"
 	"path"
-	"regexp"
 	"strings"
 	"time"
 
+	"github.com/yanet-platform/yanet-operator/internal/gatewayaccount"
 	corev1 "k8s.io/api/core/v1"
 	validation "k8s.io/apimachinery/pkg/util/validation"
 )
@@ -85,25 +85,14 @@ type CertificateProfile struct {
 	GatewayPermissions []string `json:"gatewayPermissions,omitempty"`
 }
 
-var gatewayMethodPattern = regexp.MustCompile(`^/[A-Za-z0-9_.*]+/[A-Za-z0-9_*]+$`)
-var gatewayUsernamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.@-]{0,127}$`)
-
 // ValidGatewayUsername identifies a local login, never a workload URI.
 func ValidGatewayUsername(username string) bool {
-	return gatewayUsernamePattern.MatchString(username)
+	return gatewayaccount.ValidUsername(username)
 }
 
 // ValidateGatewayPermissions accepts full gRPC paths with optional '*' globs.
 func ValidateGatewayPermissions(permissions []string) error {
-	if len(permissions) > 128 {
-		return fmt.Errorf("gatewayPermissions accepts at most 128 method patterns")
-	}
-	for _, permission := range permissions {
-		if len(permission) > 256 || !gatewayMethodPattern.MatchString(permission) {
-			return fmt.Errorf("invalid gateway permission %q: use /service/method with optional '*' globs", permission)
-		}
-	}
-	return nil
+	return gatewayaccount.ValidatePermissions(permissions)
 }
 
 // ValidateCertificates is shared by admission and rendering of persisted objects.
