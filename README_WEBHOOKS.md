@@ -58,11 +58,10 @@ webhook:
   failurePolicy: Ignore
 ```
 
-Chart-managed `yanetconfig` requires `failurePolicy: Ignore` because Helm applies
-normal resources before the post-install CA job. To use `Fail`, manage
-`YanetConfig/config` separately after the webhook is ready. Rejected requests
-still fail under `Ignore`; that policy only permits requests when the webhook
-cannot be reached.
+With certgen hooks and `failurePolicy: Fail`, apply runtime resources separately
+after the webhook is ready. For chart-managed runtime resources with `Fail`,
+follow the [cert-manager bootstrap instructions](deploy/charts/yanet-operator/README.md#runtime-resources).
+`Ignore` permits requests when the webhook is unreachable; it does not override a rejection.
 
 Setting `webhook.enabled: false` disables the server flag, webhook configuration,
 certificate mounts and certificate jobs. Structural CRD validation still applies.

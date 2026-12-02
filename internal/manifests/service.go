@@ -43,7 +43,6 @@ type ServicePlan struct {
 type ServicePortPlan struct {
 	Name           string
 	Port           int32
-	TargetPort     int32
 	TargetPortName string
 }
 
@@ -83,9 +82,6 @@ func (p ServicePlan) Validate() error {
 			return fmt.Errorf("shared Service %q port %d is duplicated", p.Name, port.Port)
 		}
 		portNumbers[port.Port] = struct{}{}
-		if port.TargetPort < 0 || port.TargetPort > 65535 {
-			return fmt.Errorf("shared Service %q target port %d must be in 0..65535", p.Name, port.TargetPort)
-		}
 	}
 	return nil
 }
@@ -201,17 +197,11 @@ func (p ServicePlan) ToService(namespace string, owner metav1.OwnerReference) *c
 	}
 	for i := range p.Ports {
 		port := &p.Ports[i]
-		targetPort := intstr.FromInt32(port.TargetPort)
-		if port.TargetPortName != "" {
-			targetPort = intstr.FromString(port.TargetPortName)
-		} else if port.TargetPort == 0 {
-			targetPort = intstr.FromInt32(port.Port)
-		}
 		service.Spec.Ports = append(service.Spec.Ports, corev1.ServicePort{
 			Name:       port.Name,
 			Port:       port.Port,
 			Protocol:   corev1.ProtocolTCP,
-			TargetPort: targetPort,
+			TargetPort: intstr.FromString(port.TargetPortName),
 		})
 	}
 	if p.Local {
