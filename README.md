@@ -38,16 +38,17 @@ helm install yanet-operator \
   --create-namespace
 ```
 
-For an existing managed installation, follow the [clean replacement instructions](release-notes/v4.0.0.md#clean-replacement)
-before updating Helm values or the operator image. Set `image.repository` to the
-published GHCR repository or a verified site mirror accessible to the cluster.
+When moving a managed installation from 3.x to 4.x, follow the
+[gateway policy replacement procedure](release-notes/v4.0.0.md#clean-replacement).
+Set `image.repository` to the published GHCR repository or a verified site mirror
+accessible to the cluster.
 Use `--set metrics.serviceMonitor.enabled=false` without Prometheus Operator.
 Set the Grafana dashboard namespace or disable it with
 `--set grafana.dashboards.enabled=false` when no Grafana sidecar consumes it.
 
 The [chart README](deploy/charts/yanet-operator/README.md) describes all values.
-Helm does not upgrade/delete CRDs in `crds/`; an existing incompatible installation
-requires the coordinated [replacement procedure](release-notes/v3.0.0.md).
+Helm does not upgrade or delete CRDs in `crds/`. For installations predating the
+3.0 API reset, see the [legacy CRD replacement procedure](release-notes/v3.0.0.md#installation-and-replacement).
 
 ## API
 
