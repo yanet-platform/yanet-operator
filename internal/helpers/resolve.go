@@ -48,6 +48,9 @@ type ResolvedImage struct {
 	Prefix   string
 	Name     string
 	Tag      string
+	// InstallationTag replaces the palette tag after patches, unless a patch
+	// substitutes the image or the installation specifies a container tag.
+	InstallationTag string
 }
 
 // ResolvedComponent is the immutable rendering input for one workload or sidecar.
@@ -141,7 +144,7 @@ func ResolveBoxComponent(config *yanetv1alpha1.YanetConfigSpec, yanet *yanetv1al
 		override := componentOverride(yanet, kind, "")
 		return &ResolvedComponent{
 			Kind: kind, Name: string(kind), Enabled: resolveEnabled(override),
-			Image:  mergeImage(config.Images, cp.Image, containerOverride(override, "controlplane")),
+			Image:  mergeImage(config.Images, cp.Image, yanet.ImageTag, containerOverride(override, "controlplane")),
 			Config: cp.Config, Numa: Int32Value(cp.Numa, 0),
 			DisabledNuma: resolveDisabledNuma(cp.DisabledNuma, yanet), Patches: box.Components.Controlplane.Patches,
 			Overrides: override,
@@ -166,7 +169,7 @@ func ResolveBoxComponent(config *yanetv1alpha1.YanetConfigSpec, yanet *yanetv1al
 		}
 		return &ResolvedComponent{
 			Kind: kind, Name: string(kind), Enabled: resolveEnabled(override),
-			Image:  mergeImage(config.Images, dp.Image, containerOverride(override, "dataplane")),
+			Image:  mergeImage(config.Images, dp.Image, yanet.ImageTag, containerOverride(override, "dataplane")),
 			Config: dp.Config, Hugepages: hugepages.DeepCopy(), Sidecars: sidecars, Patches: box.Components.Dataplane.Patches,
 			Networks: networks, NetworkResources: resources,
 			Overrides: override,
@@ -199,7 +202,7 @@ func ResolveBoxComponent(config *yanetv1alpha1.YanetConfigSpec, yanet *yanetv1al
 		override := componentOverride(yanet, kind, "")
 		return &ResolvedComponent{
 			Kind: kind, Name: string(kind), Enabled: resolveEnabled(override),
-			Image:  mergeImage(config.Images, adapter.Image, containerOverride(override, "bird-adapter")),
+			Image:  mergeImage(config.Images, adapter.Image, yanet.ImageTag, containerOverride(override, "bird-adapter")),
 			Config: adapter.Config, Patches: box.Components.BirdAdapter.Patches,
 			Overrides: override,
 		}, nil
@@ -330,7 +333,7 @@ func resolveDataplaneSidecars(config *yanetv1alpha1.YanetConfigSpec, yanet *yane
 		}
 		resolved = append(resolved, &ResolvedComponent{
 			Kind: KindSidecar, Name: sidecar.Name, Enabled: enabled,
-			Image: mergeImage(config.Images, sidecar.Image, override), Config: sidecar.Config,
+			Image: mergeImage(config.Images, sidecar.Image, yanet.ImageTag, override), Config: sidecar.Config,
 			ListenerNames: resolveListeners(sidecar.Listeners), PortIndex: index, Patches: slot.Patches,
 			SidecarOverride: override,
 		})
@@ -364,7 +367,7 @@ func resolveOperator(config *yanetv1alpha1.YanetConfigSpec, yanet *yanetv1alpha1
 	containers := make([]ResolvedContainer, 0, len(operator.Containers))
 	for _, container := range operator.Containers {
 		containers = append(containers, ResolvedContainer{
-			Name: container.Name, Image: mergeImage(config.Images, container.Image, containerOverride(override, container.Name)),
+			Name: container.Name, Image: mergeImage(config.Images, container.Image, yanet.ImageTag, containerOverride(override, container.Name)),
 			Config: container.Config,
 		})
 	}
@@ -423,7 +426,7 @@ func resolveEnabled(override *yanetv1alpha1.YanetComponentOverride) bool {
 	return override == nil || BoolValue(override.Enabled, true)
 }
 
-func mergeImage(images yanetv1alpha1.ImagesSpec, base yanetv1alpha1.ImageRef,
+func mergeImage(images yanetv1alpha1.ImagesSpec, base yanetv1alpha1.ImageRef, installationTag string,
 	override *yanetv1alpha1.YanetContainerOverride,
 ) ResolvedImage {
 	result := ResolvedImage{Registry: images.Registry, Prefix: images.Prefix, Name: base.Name, Tag: images.Tag}
@@ -442,8 +445,10 @@ func mergeImage(images yanetv1alpha1.ImagesSpec, base yanetv1alpha1.ImageRef,
 		}
 		if override.Tag != "" {
 			result.Tag = override.Tag
+			return result
 		}
 	}
+	result.InstallationTag = installationTag
 	return result
 }
 

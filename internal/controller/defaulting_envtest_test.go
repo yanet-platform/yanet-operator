@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,6 +99,36 @@ func TestAPIServerDefaulting(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("installation-image-tag", func(t *testing.T) {
+		const tag = "v2.1.0-rc.1"
+		candidate := &yanetv1alpha1.Yanet{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-image-tag", Namespace: yanet.Namespace},
+			Spec:       yanetv1alpha1.YanetSpec{BoxType: yanet.Spec.BoxType},
+		}
+		if err := apiClient.Create(testContext, candidate); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := apiClient.Delete(testContext, candidate); err != nil {
+				t.Error(err)
+			}
+		})
+		candidate.Spec.ImageTag = tag
+		if err := apiClient.Update(testContext, candidate); err != nil {
+			t.Fatalf("CRD must accept a plain image tag: %v", err)
+		}
+		stored := &yanetv1alpha1.Yanet{}
+		if err := apiClient.Get(testContext, client.ObjectKeyFromObject(candidate), stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.Spec.ImageTag != tag {
+			t.Fatalf("stored image tag = %q, want %q", stored.Spec.ImageTag, tag)
+		}
+		stored.Spec.ImageTag = "v2.1.0@sha256:" + strings.Repeat("a", 64)
+		if err := apiClient.Update(testContext, stored, client.DryRunAll); !apierrors.IsInvalid(err) {
+			t.Fatalf("CRD must reject a digest-qualified shared tag as Invalid, got %v", err)
+		}
+	})
 	t.Run("numa-bound", func(t *testing.T) {
 		// This API server has the CRDs but no admission webhooks: exercise the
 		// stored schema boundary independently of the Go validators and renderer.

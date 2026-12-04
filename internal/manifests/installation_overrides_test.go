@@ -150,6 +150,116 @@ func TestRenderDeployments_ExplicitImagesWinPalettePatches(t *testing.T) {
 	}
 }
 
+func TestRenderDeployments_InstallationImageTag(t *testing.T) {
+	const pin = "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name, imageTag, paletteTag, netconfigPin                        string
+		controlplane, dataplane, bird, adapter, peer, helper, netconfig string
+	}{
+		{
+			name: "inherit", paletteTag: "stable", netconfigPin: "0.5",
+			controlplane: "cp:stable" + pin, dataplane: "dp:stable" + pin, bird: "bird:2.15" + pin,
+			adapter: "custom-adapter:stable", peer: "peer:stable", helper: "helper:2" + pin, netconfig: "netconfig:0.5",
+		},
+		{
+			name: "candidate", imageTag: "candidate", paletteTag: "stable", netconfigPin: "0.5",
+			controlplane: "cp:candidate", dataplane: "dp:candidate", bird: "bird:candidate",
+			adapter: "custom-adapter:candidate", peer: "peer:candidate", helper: "helper:candidate", netconfig: "netconfig:0.5",
+		},
+		{
+			name: "candidate-without-palette-default", imageTag: "candidate",
+			controlplane: "cp:candidate", dataplane: "dp:candidate", bird: "bird:candidate",
+			adapter: "custom-adapter:candidate", peer: "peer:candidate", helper: "helper:candidate", netconfig: "netconfig:candidate",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const repo = "registry.example/runtime/"
+			config := overridePalette(t)
+			config.Images.Tag = tc.paletteTag
+			config.Components.Controlplane.Image.Tag = "stable" + pin
+			config.Components.Dataplane.Image.Tag = "stable"
+			config.Components.Dataplane.Sidecars[0].Image.Tag = "2.15"
+			netconfig := config.Components.Dataplane.Sidecars[0]
+			netconfig.Name = "netconfig"
+			netconfig.Image = api.ImageRef{Name: "netconfig", Tag: "0.4"}
+			config.Components.Dataplane.Sidecars = append(config.Components.Dataplane.Sidecars, netconfig)
+			config.BoxTypes[0].Components.Dataplane.Sidecars["netconfig"] = api.BoxDataplaneSidecar{}
+			operator := &config.Components.Operators[0]
+			operator.Containers[1].Image.Tag = "2" + pin
+			for _, name := range []string{"peer", "substitute"} {
+				container := operator.Containers[0]
+				container.Name = name
+				container.Image = api.ImageRef{Name: name}
+				operator.Containers = append(operator.Containers, container)
+			}
+			config.Patches = config.Patches[:1] // Keep the standby patch.
+			for name, raw := range map[string]string{
+				"images": `{"spec":{"template":{"spec":{"containers":[
+					{"name":"worker","image":"other.example/worker:stable"},
+					{"name":"substitute","image":"other.example/substitute:stable"},
+					{"name":"extra","image":"other.example/extra:stable"}]}}}}`,
+				"bird-image": `{"spec":{"template":{"spec":{"containers":[{"name":"bird","image":"` + repo + `bird:2.15` + pin + `"}]}}}}`,
+				"dp-image":   `{"spec":{"template":{"spec":{"containers":[{"name":"dataplane","image":"` + repo + `dp:stable` + pin + `"}]}}}}`,
+			} {
+				var patch api.NamedPatch
+				if err := json.Unmarshal([]byte(`{"name":"`+name+`","patch":`+raw+`}`), &patch); err != nil {
+					t.Fatal(err)
+				}
+				config.Patches = append(config.Patches, patch)
+			}
+			config.BoxTypes[0].Components.Dataplane.Patches = []string{"dp-image"}
+			installation := &api.YanetSpec{BoxType: "test", ImageTag: tc.imageTag, Components: &api.YanetComponentsOverride{
+				BirdAdapter: &api.YanetComponentOverride{Containers: map[string]api.YanetContainerOverride{"bird-adapter": {Name: "custom-adapter"}}},
+				Dataplane:   &api.YanetDataplaneOverride{Sidecars: map[string]api.YanetContainerOverride{"netconfig": {Tag: tc.netconfigPin}}},
+				Operators: map[string]api.YanetComponentOverride{"announcer": {
+					Enabled: helpers.PtrFalse(), Containers: map[string]api.YanetContainerOverride{"worker": {Tag: "hotfix"}},
+				}},
+			}}
+			build := ctx()
+			build.NodeAllocatable = corev1.ResourceList{"hugepages-2Mi": resource.MustParse("8Gi")}
+			for _, workload := range []struct {
+				kind   helpers.ComponentKind
+				images map[string]string
+			}{
+				{helpers.KindControlplane, map[string]string{"controlplane": repo + tc.controlplane}},
+				{helpers.KindDataplane, map[string]string{
+					"dataplane": repo + tc.dataplane, scopedOperatorName("bird", "bird"): repo + tc.bird,
+					scopedOperatorName("netconfig", "netconfig"): repo + tc.netconfig,
+				}},
+				{helpers.KindBirdAdapter, map[string]string{"bird-adapter": repo + tc.adapter}},
+				{helpers.KindOperator, map[string]string{
+					"worker": repo + "announcer:hotfix", "helper": repo + tc.helper, "peer": repo + tc.peer,
+					"substitute": "other.example/substitute:stable", "extra": "other.example/extra:stable",
+				}},
+			} {
+				component, err := helpers.ResolveBoxComponent(config, installation, workload.kind, "announcer")
+				if err != nil {
+					t.Fatal(err)
+				}
+				deployments, err := RenderDeployments(build, component, NewPatchRegistry(config.Patches))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, deployment := range deployments {
+					pod := deployment.Spec.Template.Spec
+					images := map[string]string{}
+					for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
+						for _, c := range containers {
+							images[c.Name] = c.Image
+						}
+					}
+					if !reflect.DeepEqual(images, workload.images) {
+						t.Errorf("%s images = %v, want %v", workload.kind, images, workload.images)
+					}
+					if workload.kind == helpers.KindOperator && *deployment.Spec.Replicas != 0 {
+						t.Error("installation image tag enabled a disabled operator")
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestRenderDeployments_IgnoresRemovedOperatorContainerOverrides(t *testing.T) {
 	config := overridePalette(t)
 	config.Components.Operators[0].Containers = config.Components.Operators[0].Containers[:1]

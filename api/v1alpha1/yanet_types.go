@@ -66,6 +66,14 @@ type YanetSpec struct {
 	// +optional
 	AutoSync *bool `json:"autoSync,omitempty"`
 
+	// ImageTag replaces inherited and explicit tags, including digest pins, on
+	// all declared component images for this installation. Explicit container
+	// tags in this Yanet take precedence. Patches that substitute the image
+	// repository or tag are left unchanged by ImageTag. Empty means inherit.
+	// +kubebuilder:validation:Pattern=`^([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?$`
+	// +optional
+	ImageTag string `json:"imageTag,omitempty"`
+
 	// Components offers narrow, per-installation overrides for
 	// individual components: images, enabled flags, controlplane NUMA selection
 	// and the dataplane's hugepages and complete network attachment list.
