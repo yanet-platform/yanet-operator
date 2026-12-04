@@ -13,7 +13,9 @@ spec:
     kubernetes.io/hostname: example-release
   enabled: true
   autoSync: true
-  # Optional shared release override for this installation only:
+  # Optional tag for all declared component images in this installation.
+  # Set a per-container or sidecar tag below for any version exceptions.
+  # Pick a tag published for every image you want to update.
   # imageTag: v2.1.0
   # All components, patches and resources are defined in YanetConfig.boxTypes[release].
   # Nothing else is required here.

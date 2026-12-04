@@ -153,16 +153,37 @@ func TestRenderDeployments_ExplicitImagesWinPalettePatches(t *testing.T) {
 func TestRenderDeployments_InstallationImageTag(t *testing.T) {
 	const pin = "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	for _, tc := range []struct {
-		name, imageTag                                  string
-		controlplane, dataplane, sidecar, adapter, peer string
+		name, imageTag, paletteTag, netconfigPin                        string
+		controlplane, dataplane, bird, adapter, peer, helper, netconfig string
 	}{
-		{"inherit", "", "cp:stable" + pin, "dp:stable" + pin, "bird:stable" + pin, "custom-adapter:stable", "peer:stable"},
-		{"candidate", "candidate", "cp:candidate", "dp:candidate", "bird:candidate", "custom-adapter:candidate", "peer:candidate"},
+		{
+			name: "inherit", paletteTag: "stable", netconfigPin: "0.5",
+			controlplane: "cp:stable" + pin, dataplane: "dp:stable" + pin, bird: "bird:2.15" + pin,
+			adapter: "custom-adapter:stable", peer: "peer:stable", helper: "helper:2" + pin, netconfig: "netconfig:0.5",
+		},
+		{
+			name: "candidate", imageTag: "candidate", paletteTag: "stable", netconfigPin: "0.5",
+			controlplane: "cp:candidate", dataplane: "dp:candidate", bird: "bird:candidate",
+			adapter: "custom-adapter:candidate", peer: "peer:candidate", helper: "helper:candidate", netconfig: "netconfig:0.5",
+		},
+		{
+			name: "candidate-without-palette-default", imageTag: "candidate",
+			controlplane: "cp:candidate", dataplane: "dp:candidate", bird: "bird:candidate",
+			adapter: "custom-adapter:candidate", peer: "peer:candidate", helper: "helper:candidate", netconfig: "netconfig:candidate",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const repo = "registry.example/runtime/"
 			config := overridePalette(t)
+			config.Images.Tag = tc.paletteTag
 			config.Components.Controlplane.Image.Tag = "stable" + pin
+			config.Components.Dataplane.Image.Tag = "stable"
+			config.Components.Dataplane.Sidecars[0].Image.Tag = "2.15"
+			netconfig := config.Components.Dataplane.Sidecars[0]
+			netconfig.Name = "netconfig"
+			netconfig.Image = api.ImageRef{Name: "netconfig", Tag: "0.4"}
+			config.Components.Dataplane.Sidecars = append(config.Components.Dataplane.Sidecars, netconfig)
+			config.BoxTypes[0].Components.Dataplane.Sidecars["netconfig"] = api.BoxDataplaneSidecar{}
 			operator := &config.Components.Operators[0]
 			operator.Containers[1].Image.Tag = "2" + pin
 			for _, name := range []string{"peer", "substitute"} {
@@ -177,7 +198,7 @@ func TestRenderDeployments_InstallationImageTag(t *testing.T) {
 					{"name":"worker","image":"other.example/worker:stable"},
 					{"name":"substitute","image":"other.example/substitute:stable"},
 					{"name":"extra","image":"other.example/extra:stable"}]}}}}`,
-				"bird-image": `{"spec":{"template":{"spec":{"containers":[{"name":"bird","image":"` + repo + `bird:stable` + pin + `"}]}}}}`,
+				"bird-image": `{"spec":{"template":{"spec":{"containers":[{"name":"bird","image":"` + repo + `bird:2.15` + pin + `"}]}}}}`,
 				"dp-image":   `{"spec":{"template":{"spec":{"containers":[{"name":"dataplane","image":"` + repo + `dp:stable` + pin + `"}]}}}}`,
 			} {
 				var patch api.NamedPatch
@@ -189,6 +210,7 @@ func TestRenderDeployments_InstallationImageTag(t *testing.T) {
 			config.BoxTypes[0].Components.Dataplane.Patches = []string{"dp-image"}
 			installation := &api.YanetSpec{BoxType: "test", ImageTag: tc.imageTag, Components: &api.YanetComponentsOverride{
 				BirdAdapter: &api.YanetComponentOverride{Containers: map[string]api.YanetContainerOverride{"bird-adapter": {Name: "custom-adapter"}}},
+				Dataplane:   &api.YanetDataplaneOverride{Sidecars: map[string]api.YanetContainerOverride{"netconfig": {Tag: tc.netconfigPin}}},
 				Operators: map[string]api.YanetComponentOverride{"announcer": {
 					Enabled: helpers.PtrFalse(), Containers: map[string]api.YanetContainerOverride{"worker": {Tag: "hotfix"}},
 				}},
@@ -200,10 +222,13 @@ func TestRenderDeployments_InstallationImageTag(t *testing.T) {
 				images map[string]string
 			}{
 				{helpers.KindControlplane, map[string]string{"controlplane": repo + tc.controlplane}},
-				{helpers.KindDataplane, map[string]string{"dataplane": repo + tc.dataplane, scopedOperatorName("bird", "bird"): repo + tc.sidecar}},
+				{helpers.KindDataplane, map[string]string{
+					"dataplane": repo + tc.dataplane, scopedOperatorName("bird", "bird"): repo + tc.bird,
+					scopedOperatorName("netconfig", "netconfig"): repo + tc.netconfig,
+				}},
 				{helpers.KindBirdAdapter, map[string]string{"bird-adapter": repo + tc.adapter}},
 				{helpers.KindOperator, map[string]string{
-					"worker": repo + "announcer:hotfix", "helper": repo + "helper:2" + pin, "peer": repo + tc.peer,
+					"worker": repo + "announcer:hotfix", "helper": repo + tc.helper, "peer": repo + tc.peer,
 					"substitute": "other.example/substitute:stable", "extra": "other.example/extra:stable",
 				}},
 			} {

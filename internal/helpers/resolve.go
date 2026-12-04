@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
-	"strings"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
 )
@@ -49,8 +48,8 @@ type ResolvedImage struct {
 	Prefix   string
 	Name     string
 	Tag      string
-	// InstallationTag is a shared-release override to apply to matching images
-	// after patches have selected the final container images.
+	// InstallationTag replaces the palette tag after patches, unless a patch
+	// substitutes the image or the installation specifies a container tag.
 	InstallationTag string
 }
 
@@ -449,13 +448,7 @@ func mergeImage(images yanetv1alpha1.ImagesSpec, base yanetv1alpha1.ImageRef, in
 			return result
 		}
 	}
-	if installationTag != "" {
-		sharedTag, _, _ := strings.Cut(images.Tag, "@")
-		tag, _, _ := strings.Cut(result.Tag, "@")
-		if tag == sharedTag {
-			result.InstallationTag = installationTag
-		}
-	}
+	result.InstallationTag = installationTag
 	return result
 }
 

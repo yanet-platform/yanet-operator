@@ -221,14 +221,14 @@ Set `yanetconfig.spec.components.controlplane.numa` explicitly for multi-NUMA
 hosts before upgrading. It defaults to 1 and does not depend on node labels.
 Per-installation `disabledNuma` excludes domains without renumbering the rest.
 
-Omitted or empty palette tags inherit `YanetConfig.spec.images.tag`. To select
-a different shared release for just one installation, set `Yanet.spec.imageTag`
-to a plain OCI tag. It replaces inherited tags and explicit palette tags that
-match the shared tag, even if they have per-image digest pins. The new references
-use the new tag without the old digest. An omitted or empty `imageTag` preserves
-the existing rendering.
+Set `Yanet.spec.imageTag` to a plain OCI tag to override the palette tags for
+one installation. It replaces both inherited and explicitly set palette tags,
+including digest pins. It applies to all declared component images, including
+native sidecars and all declared operator containers. An explicit container or
+sidecar tag in the same `Yanet` wins. Use those overrides for any components
+that need a separate version, such as BIRD or netconfig.
 
-For example, set the shared release to `v2.1.0` and give the dataplane a hotfix:
+For example, set the installation tag to `v2.1.0` and give the dataplane a hotfix:
 
 ```yaml
 spec:
@@ -241,11 +241,11 @@ spec:
           tag: v2.1.0-hotfix
 ```
 
-An explicit container or sidecar `tag` always wins. The shared release override
-applies only to declared component containers, including native sidecars and
-operator containers. Images with a different palette tag, images added by
-patches, and patches that substitute a different repository or tag retain
-their existing versions unless explicitly overridden per container.
+When `imageTag` is omitted or empty, existing image resolution is unchanged:
+omitted or empty palette tags inherit `YanetConfig.spec.images.tag`. The shared
+override leaves images added or substituted by patches unchanged. On existing
+clusters, apply the updated CRD from the chart before using `imageTag`;
+`helm upgrade` does not update installed CRDs.
 
 Explicit installation image overrides are applied after palette patches, using
 the effective palette registry/prefix and inherited image fields. Component

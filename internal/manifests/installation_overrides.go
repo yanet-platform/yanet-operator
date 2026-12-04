@@ -89,8 +89,8 @@ func applyInstallationImageTag(deployment *appsv1.Deployment, name string, image
 	if err != nil {
 		return // A patch may have removed a container without an explicit override.
 	}
-	// Keep patch substitutions. A digest pin of the same repository and tag
-	// still belongs to the shared release and must not survive a tag change.
+	// Keep patch substitutions, but discard a digest pin of the original
+	// repository and tag when applying the installation tag.
 	current, _, _ := strings.Cut(container.Image, "@")
 	palette, _, _ := strings.Cut(image.FullPath(), "@")
 	if current == palette {

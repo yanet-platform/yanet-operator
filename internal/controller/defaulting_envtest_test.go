@@ -100,16 +100,32 @@ func TestAPIServerDefaulting(t *testing.T) {
 		}
 	}
 	t.Run("installation-image-tag", func(t *testing.T) {
-		candidate := yanet.DeepCopy()
-		candidate.Spec.ImageTag = "v2.1.0-rc.1"
-		if err := apiClient.Update(testContext, candidate, client.DryRunAll); err != nil {
+		const tag = "v2.1.0-rc.1"
+		candidate := &yanetv1alpha1.Yanet{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-image-tag", Namespace: yanet.Namespace},
+			Spec:       yanetv1alpha1.YanetSpec{BoxType: yanet.Spec.BoxType},
+		}
+		if err := apiClient.Create(testContext, candidate); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := apiClient.Delete(testContext, candidate); err != nil {
+				t.Error(err)
+			}
+		})
+		candidate.Spec.ImageTag = tag
+		if err := apiClient.Update(testContext, candidate); err != nil {
 			t.Fatalf("CRD must accept a plain image tag: %v", err)
 		}
-		if candidate.Spec.ImageTag != "v2.1.0-rc.1" {
-			t.Fatalf("API server did not preserve the image tag: %q", candidate.Spec.ImageTag)
+		stored := &yanetv1alpha1.Yanet{}
+		if err := apiClient.Get(testContext, client.ObjectKeyFromObject(candidate), stored); err != nil {
+			t.Fatal(err)
 		}
-		candidate.Spec.ImageTag = "v2.1.0@sha256:" + strings.Repeat("a", 64)
-		if err := apiClient.Update(testContext, candidate, client.DryRunAll); !apierrors.IsInvalid(err) {
+		if stored.Spec.ImageTag != tag {
+			t.Fatalf("stored image tag = %q, want %q", stored.Spec.ImageTag, tag)
+		}
+		stored.Spec.ImageTag = "v2.1.0@sha256:" + strings.Repeat("a", 64)
+		if err := apiClient.Update(testContext, stored, client.DryRunAll); !apierrors.IsInvalid(err) {
 			t.Fatalf("CRD must reject a digest-qualified shared tag as Invalid, got %v", err)
 		}
 	})
