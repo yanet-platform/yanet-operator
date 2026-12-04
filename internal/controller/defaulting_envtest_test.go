@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,6 +99,20 @@ func TestAPIServerDefaulting(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Run("installation-image-tag", func(t *testing.T) {
+		candidate := yanet.DeepCopy()
+		candidate.Spec.ImageTag = "v2.1.0-rc.1"
+		if err := apiClient.Update(testContext, candidate, client.DryRunAll); err != nil {
+			t.Fatalf("CRD must accept a plain image tag: %v", err)
+		}
+		if candidate.Spec.ImageTag != "v2.1.0-rc.1" {
+			t.Fatalf("API server did not preserve the image tag: %q", candidate.Spec.ImageTag)
+		}
+		candidate.Spec.ImageTag = "v2.1.0@sha256:" + strings.Repeat("a", 64)
+		if err := apiClient.Update(testContext, candidate, client.DryRunAll); !apierrors.IsInvalid(err) {
+			t.Fatalf("CRD must reject a digest-qualified shared tag as Invalid, got %v", err)
+		}
+	})
 	t.Run("numa-bound", func(t *testing.T) {
 		// This API server has the CRDs but no admission webhooks: exercise the
 		// stored schema boundary independently of the Go validators and renderer.

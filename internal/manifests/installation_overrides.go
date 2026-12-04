@@ -39,10 +39,19 @@ func applyInstallationOverrides(deployment, unpatched *appsv1.Deployment, compon
 	}
 	for _, sidecar := range component.Sidecars {
 		if sidecar.Enabled {
-			if err := applyImageOverride(deployment, scopedOperatorName(sidecar.Name, sidecar.Name), sidecar.Image, sidecar.SidecarOverride); err != nil {
+			name := scopedOperatorName(sidecar.Name, sidecar.Name)
+			if err := applyImageOverride(deployment, name, sidecar.Image, sidecar.SidecarOverride); err != nil {
 				return err
 			}
+			applyInstallationImageTag(deployment, name, sidecar.Image)
 		}
+	}
+	if component.Kind == helpers.KindOperator {
+		for _, container := range component.Containers {
+			applyInstallationImageTag(deployment, container.Name, container.Image)
+		}
+	} else {
+		applyInstallationImageTag(deployment, toLowerKebab(string(component.Kind)), component.Image)
 	}
 	if component.Kind == helpers.KindDataplane {
 		original := &unpatched.Spec.Template.Spec.Containers[0]
@@ -70,6 +79,24 @@ func applyImageOverride(deployment *appsv1.Deployment, name string, image helper
 	}
 	container.Image = image.FullPath()
 	return nil
+}
+
+func applyInstallationImageTag(deployment *appsv1.Deployment, name string, image helpers.ResolvedImage) {
+	if image.InstallationTag == "" {
+		return
+	}
+	container, err := findContainer(deployment, name)
+	if err != nil {
+		return // A patch may have removed a container without an explicit override.
+	}
+	// Keep patch substitutions. A digest pin of the same repository and tag
+	// still belongs to the shared release and must not survive a tag change.
+	current, _, _ := strings.Cut(container.Image, "@")
+	palette, _, _ := strings.Cut(image.FullPath(), "@")
+	if current == palette {
+		image.Tag = image.InstallationTag
+		container.Image = image.FullPath()
+	}
 }
 
 func hasHugepages(resources corev1.ResourceList) bool {

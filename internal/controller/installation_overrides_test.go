@@ -15,6 +15,7 @@ import (
 
 func TestReconcileInstallationOverridesAfterPatches(t *testing.T) {
 	y := reviewInstallation("overrides", "node-1")
+	y.Spec.ImageTag = "shared-candidate"
 	y.Spec.Components = &api.YanetComponentsOverride{Dataplane: &api.YanetDataplaneOverride{
 		YanetComponentOverride: api.YanetComponentOverride{Enabled: helpers.PtrTrue(), Containers: map[string]api.YanetContainerOverride{"dataplane": {Tag: "candidate"}}},
 		Hugepages:              &api.Hugepages{Size: "2Mi", Count: 1024},
@@ -24,10 +25,15 @@ func TestReconcileInstallationOverridesAfterPatches(t *testing.T) {
 	}}
 	r, snapshot := makeReconcilerEnv(t, y, node)
 	snapshot.Config = minimalConfig()
+	snapshot.Config.Images.Tag = "v1"
 	snapshot.Config.Components.Dataplane.Hugepages = &api.Hugepages{Size: "1Gi", Count: 4}
 	snapshot.Config.Patches = []api.NamedPatch{{Name: "standby", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"replicas":0,"template":{"spec":{"containers":[{"name":"dataplane","image":"patched:old","resources":{"requests":{"hugepages-1Gi":"4Gi"},"limits":{"hugepages-1Gi":"4Gi"}}}]}}}}`)}}}
 	snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"standby"}
 	reconcileAndRead(t, r, y)
+	controlplane := transitionDeployment(t, r, string(helpers.KindControlplane))
+	if got := controlplane.Spec.Template.Spec.Containers[0].Image; got != "cp:shared-candidate" {
+		t.Fatalf("controlplane image = %q, want cp:shared-candidate", got)
+	}
 	deployment := transitionDeployment(t, r, string(helpers.KindDataplane))
 	if *deployment.Spec.Replicas != 1 || deployment.Spec.Template.Spec.Containers[0].Image != "dp:candidate" {
 		t.Fatalf("typed overrides lost: %+v", deployment.Spec)

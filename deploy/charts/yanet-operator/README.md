@@ -221,9 +221,31 @@ Set `yanetconfig.spec.components.controlplane.numa` explicitly for multi-NUMA
 hosts before upgrading. It defaults to 1 and does not depend on node labels.
 Per-installation `disabledNuma` excludes domains without renumbering the rest.
 
-Image tags follow installation container override, palette tag, then
-`yanetconfig.spec.images.tag`. Omitted/empty palette tags inherit the global tag.
-Set the common runtime version once and keep explicit tags only for exceptions.
+Omitted or empty palette tags inherit `YanetConfig.spec.images.tag`. To select
+a different shared release for just one installation, set `Yanet.spec.imageTag`
+to a plain OCI tag. It replaces inherited tags and explicit palette tags that
+match the shared tag, even if they have per-image digest pins. The new references
+use the new tag without the old digest. An omitted or empty `imageTag` preserves
+the existing rendering.
+
+For example, set the shared release to `v2.1.0` and give the dataplane a hotfix:
+
+```yaml
+spec:
+  boxType: release
+  imageTag: v2.1.0
+  components:
+    dataplane:
+      containers:
+        dataplane:
+          tag: v2.1.0-hotfix
+```
+
+An explicit container or sidecar `tag` always wins. The shared release override
+applies only to declared component containers, including native sidecars and
+operator containers. Images with a different palette tag, images added by
+patches, and patches that substitute a different repository or tag retain
+their existing versions unless explicitly overridden per container.
 
 Explicit installation image overrides are applied after palette patches, using
 the effective palette registry/prefix and inherited image fields. Component
