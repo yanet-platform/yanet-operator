@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -577,44 +578,45 @@ func TestSetConditionsDegraded_ClearsReady(t *testing.T) {
 // H5: pod aggregation
 // ---------------------------------------------------------------------------
 
-func TestCollectPods_GroupsByPhase(t *testing.T) {
+func TestCollectPods_GroupsByPhaseAndReportsRunningDataplaneTags(t *testing.T) {
 	yanet := &yanetv1alpha1.Yanet{
 		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
 	}
-	pods := []client.Object{
-		&corev1.Pod{
+	pod := func(name, component, image string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "p-running", Namespace: "yanet",
-				Labels: map[string]string{manifests.LabelYanet: "y"},
+				Name: name, Namespace: "yanet",
+				Labels: map[string]string{manifests.LabelYanet: "y", manifests.LabelComponent: component},
 			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "p-pending", Namespace: "yanet",
-				Labels: map[string]string{manifests.LabelYanet: "y"},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodPending},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "p-foreign", Namespace: "yanet",
-				Labels: map[string]string{manifests.LabelYanet: "another-yanet"},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: component, Image: image},
+				{Name: "exporter", Image: "registry.example:5000/exporter:9.9"},
+			}},
+			Status: corev1.PodStatus{Phase: phase},
+		}
 	}
-	r, _ := makeReconcilerEnv(t, append(pods, yanet)...)
-	out, err := collectPods(context.Background(), r.Client, yanet)
+	foreign := pod("p-foreign", "dataplane", "registry.example/dp:foreign", corev1.PodRunning)
+	foreign.Labels[manifests.LabelYanet] = "another-yanet"
+	r, _ := makeReconcilerEnv(t,
+		yanet, foreign,
+		pod("p-old", "dataplane", "registry.example:5000/yanet/dp:0.8.0@sha256:0123", corev1.PodRunning),
+		pod("p-new", "dataplane", "registry.example:5000/yanet/dp:0.8.1", corev1.PodRunning),
+		pod("p-pending", "dataplane", "registry.example/dp:0.9.0", corev1.PodPending),
+		pod("p-controlplane", "controlplane", "registry.example/cp:0.7.0", corev1.PodRunning),
+	)
+	out, version, err := collectPods(context.Background(), r.Client, yanet)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if got := out[corev1.PodRunning]; len(got) != 1 || got[0] != "p-running" {
-		t.Errorf("Running bucket: got %v want [p-running]", got)
+	if got, want := out[corev1.PodRunning], []string{"p-controlplane", "p-new", "p-old"}; !slices.Equal(got, want) {
+		t.Errorf("Running bucket: got %v want %v", got, want)
 	}
-	if got := out[corev1.PodPending]; len(got) != 1 || got[0] != "p-pending" {
+	if got := out[corev1.PodPending]; !slices.Equal(got, []string{"p-pending"}) {
 		t.Errorf("Pending bucket: got %v want [p-pending]", got)
+	}
+	if version != "0.8.0,0.8.1" {
+		t.Errorf("version: got %q want %q", version, "0.8.0,0.8.1")
 	}
 }
 

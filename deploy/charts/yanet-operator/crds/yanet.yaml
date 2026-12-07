@@ -1081,6 +1081,9 @@ spec:
     - jsonPath: .spec.autoSync
       name: AutoSync
       type: boolean
+    - jsonPath: .status.version
+      name: Version
+      type: string
     - jsonPath: .status.conditions[?(@.type=="Available")].status
       name: Available
       type: string
@@ -1548,6 +1551,11 @@ spec:
                       type: string
                     type: array
                 type: object
+              version:
+                description: |-
+                  Version lists the dataplane image tags of running Pods, sorted and
+                  comma-separated. Several values mean a rollout is in progress.
+                type: string
             type: object
         type: object
         x-kubernetes-validations:

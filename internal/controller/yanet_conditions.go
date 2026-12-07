@@ -19,9 +19,13 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
+	"strings"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/helpers"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -203,28 +207,49 @@ func mergeConditions(existing, fresh []metav1.Condition, now metav1.Time) []meta
 	return out
 }
 
-// collectPods lists Pods labelled as ours and groups their names
-// by phase. An empty result is fine and merely means no Pod has been
-// scheduled yet.
+// collectPods lists Pods labelled as ours, groups their names by phase and
+// reports the dataplane image tags of running Pods. An empty result is fine
+// and merely means no Pod has been scheduled yet.
 func collectPods(
 	ctx context.Context,
 	cl client.Client,
 	yanet *yanetv1alpha1.Yanet,
-) (map[corev1.PodPhase][]string, error) {
-	pods := &corev1.PodList{}
-	if err := cl.List(ctx, pods,
+) (pods map[corev1.PodPhase][]string, version string, err error) {
+	list := &corev1.PodList{}
+	if err := cl.List(ctx, list,
 		client.InNamespace(yanet.Namespace),
 		client.MatchingLabels{manifests.LabelYanet: yanet.Name},
 	); err != nil {
-		return nil, fmt.Errorf("list Pods for Yanet %s/%s: %w", yanet.Namespace, yanet.Name, err)
+		return nil, "", fmt.Errorf("list Pods for Yanet %s/%s: %w", yanet.Namespace, yanet.Name, err)
 	}
-	out := map[corev1.PodPhase][]string{}
-	for i := range pods.Items {
-		p := &pods.Items[i]
-		out[p.Status.Phase] = append(out[p.Status.Phase], p.Name)
+	pods = map[corev1.PodPhase][]string{}
+	tags := map[string]struct{}{}
+	for i := range list.Items {
+		p := &list.Items[i]
+		pods[p.Status.Phase] = append(pods[p.Status.Phase], p.Name)
+		if p.Status.Phase != corev1.PodRunning || p.Labels[manifests.LabelComponent] != string(helpers.KindDataplane) {
+			continue
+		}
+		for _, container := range p.Spec.Containers {
+			if container.Name == yanetv1alpha1.DataplaneContainerName {
+				if tag := imageTag(container.Image); tag != "" {
+					tags[tag] = struct{}{}
+				}
+			}
+		}
 	}
-	for k := range out {
-		sort.Strings(out[k])
+	for k := range pods {
+		sort.Strings(pods[k])
 	}
-	return out, nil
+	return pods, strings.Join(slices.Sorted(maps.Keys(tags)), ","), nil
+}
+
+// imageTag returns the tag of an image reference without its digest.
+func imageTag(image string) string {
+	image, _, _ = strings.Cut(image, "@")
+	name := image[strings.LastIndex(image, "/")+1:]
+	if _, tag, found := strings.Cut(name, ":"); found {
+		return tag
+	}
+	return ""
 }

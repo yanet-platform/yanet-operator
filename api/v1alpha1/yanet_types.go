@@ -222,6 +222,11 @@ type YanetStatus struct {
 	// Services lists managed Service names.
 	// +optional
 	Services []string `json:"services,omitempty"`
+
+	// Version lists the dataplane image tags of running Pods, sorted and
+	// comma-separated. Several values mean a rollout is in progress.
+	// +optional
+	Version string `json:"version,omitempty"`
 }
 
 // SyncStatus summarises generated Deployments by sync state.
@@ -262,6 +267,7 @@ type NodeStatus struct {
 //+kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must fit in a 63-character workload label"
 //+kubebuilder:printcolumn:name="BoxType",type=string,JSONPath=`.spec.boxType`
 //+kubebuilder:printcolumn:name="AutoSync",type=boolean,JSONPath=`.spec.autoSync`
+//+kubebuilder:printcolumn:name="Version",type=string,JSONPath=`.status.version`
 //+kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
 //+kubebuilder:printcolumn:name="Progressing",type=string,JSONPath=`.status.conditions[?(@.type=="Progressing")].status`
 //+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

@@ -564,11 +564,11 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		serviceNames = append(serviceNames, name)
 	}
 	sort.Strings(serviceNames)
-	pods, podErr := collectPods(ctx, r.Client, yanet)
+	pods, version, podErr := collectPods(ctx, r.Client, yanet)
 	if podErr != nil {
 		reconcileErrs = append(reconcileErrs, podErr)
 		// Preserve the last observation when the API could not be read.
-		pods = yanet.Status.Pods
+		pods, version = yanet.Status.Pods, yanet.Status.Version
 	}
 	setCertificateConditions(yanet, cfg.Spec.Certificates != nil, certificatesIssued, credentialsDelivered)
 	if len(reconcileErrs) > 0 {
@@ -582,6 +582,7 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		yanet.Status.Services = serviceNames
 		yanet.Status.Sync = aggregateSyncStatus(nodesStatus)
 		yanet.Status.Pods = pods
+		yanet.Status.Version = version
 		setConditionsDegraded(yanet, "ReconcileFailed", reconcileErr.Error())
 		desiredStatus := yanet.Status
 		statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
@@ -616,6 +617,7 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		yanet.Status.Services = serviceNames
 		yanet.Status.Sync = aggregateSyncStatus(nodesStatus)
 		yanet.Status.Pods = pods
+		yanet.Status.Version = version
 		setConditionsDegraded(yanet, "ReconcileFailed", err.Error())
 		desiredStatus := yanet.Status
 		statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
@@ -629,6 +631,7 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 	yanet.Status.Services = serviceNames
 	yanet.Status.Sync = aggregateSyncStatus(nodesStatus)
 	yanet.Status.Pods = pods
+	yanet.Status.Version = version
 	yanet.Status.Conditions = computeConditions(yanet, missingOperators)
 	if len(pruned.RetainedConfigMaps) > 0 {
 		sort.Strings(pruned.RetainedConfigMaps)
