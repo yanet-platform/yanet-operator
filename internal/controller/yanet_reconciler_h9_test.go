@@ -303,7 +303,7 @@ func TestApplyDeployment_RetriesConflictAndMergesLabels(t *testing.T) {
 			},
 		}).
 		Build()
-	r := &YanetReconciler{Client: cl, Scheme: s}
+	r := &YanetReconciler{Client: cl}
 
 	state, requeue, err := r.applyDeployment(
 		context.Background(),
@@ -363,7 +363,7 @@ func TestApplyDeployment_RevalidatesOwnershipInsideRetry(t *testing.T) {
 			},
 		}).
 		Build()
-	r := &YanetReconciler{Client: cl, Scheme: s}
+	r := &YanetReconciler{Client: cl}
 
 	state, _, err := r.applyDeployment(
 		context.Background(), desired, true, 0, "node-A", silentLogger(),
@@ -406,7 +406,6 @@ func TestReconcileYanet_PruneFailureReturnsErrorAndDegrades(t *testing.T) {
 		Build()
 	r := &YanetReconciler{
 		Client:       cl,
-		Scheme:       s,
 		GlobalConfig: &configsnapshot.Store{},
 	}
 	setConfig(t, cl, minimalConfig())

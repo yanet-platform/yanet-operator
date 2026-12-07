@@ -217,7 +217,7 @@ func TestOperatorPlacementColocation(t *testing.T) {
 	yanet := reviewYanet()
 	config := &yanetv1alpha1.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: "config", UID: "config-owner"}, Spec: colocatedConfig(t)}
 	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode(), config)
-	shared := &YanetConfigReconciler{Client: r.Client, Scheme: r.Scheme, GlobalConfig: snapshot}
+	shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
 	if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 		t.Fatal(err)
 	}

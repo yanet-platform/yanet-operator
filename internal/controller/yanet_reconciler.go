@@ -270,18 +270,7 @@ func (r *YanetReconciler) resolveInstallation(ctx context.Context, yanet *yanetv
 		logger.Info("no nodes matched spec.nodeSelector; nothing to do")
 	}
 	registry := manifests.NewPatchRegistry(cfg.Patches)
-	owner := metav1.OwnerReference{
-		APIVersion:         yanet.APIVersion,
-		Kind:               yanet.Kind,
-		Name:               yanet.Name,
-		UID:                yanet.UID,
-		Controller:         helpers.PtrTrue(),
-		BlockOwnerDeletion: helpers.PtrTrue(),
-	}
-	if owner.APIVersion == "" {
-		owner.APIVersion = yanetv1alpha1.GroupVersion.String()
-		owner.Kind = "Yanet"
-	}
+	owner := yanetOwnerRef(yanet)
 
 	updateWindow := time.Duration(cfg.UpdateWindow) * time.Second
 	pullPolicy := cfg.Images.PullPolicy
@@ -355,6 +344,10 @@ func (p *applyProgress) requeueAtMost(delay time.Duration) {
 	if delay > 0 && (p.earliestRequeue == 0 || delay < p.earliestRequeue) {
 		p.earliestRequeue = delay
 	}
+}
+
+func yanetOwnerRef(yanet *yanetv1alpha1.Yanet) metav1.OwnerReference {
+	return *metav1.NewControllerRef(yanet, yanetv1alpha1.GroupVersion.WithKind("Yanet"))
 }
 
 func nodeBuildContext(yanet *yanetv1alpha1.Yanet, node *corev1.Node, cfg *yanetv1alpha1.YanetConfigSpec, certificates *yanetv1alpha1.CertificateManagementSpec, pullPolicy corev1.PullPolicy, owner metav1.OwnerReference) (manifests.BuildContext, error) {
@@ -1275,16 +1268,15 @@ func (r *YanetReconciler) applyInlineConfigMaps(
 			cm.Data = map[string]string{"config": content}
 			ensureLabel(&cm.ObjectMeta, manifests.LabelYanet, buildCtx.YanetName)
 			ensureLabel(&cm.ObjectMeta, manifests.LabelComponent, rc.Name)
-			// R8: install the proper controller OwnerReference
-			// using the runtime Scheme. This guarantees the
-			// APIVersion/Kind are filled correctly even when
-			// the input Yanet's TypeMeta is empty (which it is
-			// after a typed Get).
-			if r.Scheme != nil {
-				if serr := controllerutil.SetControllerReference(yanet, cm, r.Scheme); serr != nil {
-					return serr
+			owner := yanetOwnerRef(yanet)
+			// Refresh the verified controller in place; keep other owners.
+			for i, ref := range cm.OwnerReferences {
+				if ref.Controller != nil && *ref.Controller {
+					cm.OwnerReferences[i] = owner
+					return r.checkGlobalStop()
 				}
 			}
+			cm.OwnerReferences = append(cm.OwnerReferences, owner)
 			return r.checkGlobalStop()
 		})
 		if err != nil {

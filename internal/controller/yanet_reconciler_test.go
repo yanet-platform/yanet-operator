@@ -71,7 +71,6 @@ func makeReconcilerEnv(t *testing.T, objs ...client.Object) (*YanetReconciler, *
 	cfg := &configsnapshot.Store{}
 	r := &YanetReconciler{
 		Client:       cl,
-		Scheme:       s,
 		GlobalConfig: cfg,
 	}
 	return r, cfg

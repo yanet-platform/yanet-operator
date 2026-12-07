@@ -210,7 +210,7 @@ func TestMapConfigToYanetsOnlyEnqueuesInstallations(t *testing.T) {
 			return errors.New("unexpected read")
 		},
 	})
-	r := &YanetReconciler{Client: cl, Scheme: scheme, GlobalConfig: snapshot}
+	r := &YanetReconciler{Client: cl, GlobalConfig: snapshot}
 	requests := r.mapConfigToYanets(testContext, config)
 	if len(requests) != 1 || requests[0].NamespacedName != client.ObjectKeyFromObject(installation) {
 		t.Fatalf("unexpected mapped requests: %+v", requests)

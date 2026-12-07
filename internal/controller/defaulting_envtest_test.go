@@ -176,7 +176,7 @@ func TestAPIServerDefaulting(t *testing.T) {
 		}
 	})
 	snapshot := &configsnapshot.Store{}
-	r := &YanetReconciler{Client: c, Scheme: scheme, GlobalConfig: snapshot}
+	r := &YanetReconciler{Client: c, GlobalConfig: snapshot}
 	cr := &YanetConfigReconciler{Client: c, APIReader: apiClient, Scheme: scheme, GlobalConfig: snapshot}
 	reconcileConfig := func(t *testing.T) {
 		t.Helper()

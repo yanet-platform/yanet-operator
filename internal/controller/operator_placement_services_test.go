@@ -86,7 +86,7 @@ func TestOperatorPlacementServiceCutoverWaitsForScopeDrain(t *testing.T) {
 				otherInstallation := second.DeepCopy()
 				otherInstallation.Name, otherInstallation.Spec.BoxType = "other", "other"
 				r, snapshot := makeReconcilerEnv(t, yanet, second, healthy, otherInstallation, reviewNode(), config)
-				shared := &YanetConfigReconciler{Client: r.Client, Scheme: r.Scheme, GlobalConfig: snapshot}
+				shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
 				if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 					t.Fatal(err)
 				}
@@ -174,7 +174,7 @@ func TestOperatorPlacementServiceCutoverResidualProducers(t *testing.T) {
 			config := &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: "config", UID: "config-owner"}, Spec: colocatedConfig(t)}
 			setMonitorPlacement(config, false)
 			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode(), config)
-			shared := &YanetConfigReconciler{Client: r.Client, Scheme: r.Scheme, GlobalConfig: snapshot}
+			shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
 			if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 				t.Fatal(err)
 			}
@@ -228,7 +228,7 @@ func TestOperatorPlacementServiceCutoverListFailure(t *testing.T) {
 			healthy := yanet.DeepCopy()
 			healthy.Namespace = "healthy"
 			r, snapshot := makeReconcilerEnv(t, yanet, healthy, config)
-			shared := &YanetConfigReconciler{Client: r.Client, Scheme: r.Scheme, GlobalConfig: snapshot}
+			shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
 			if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 				t.Fatal(err)
 			}

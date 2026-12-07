@@ -114,7 +114,6 @@ var _ = BeforeSuite(func() {
 	globalConfig = &configsnapshot.Store{}
 	err = (&YanetReconciler{
 		Client:       k8sManager.GetClient(),
-		Scheme:       k8sManager.GetScheme(),
 		Recorder:     k8sManager.GetEventRecorder("yanet-controller"),
 		GlobalConfig: globalConfig,
 	}).SetupWithManager(k8sManager)

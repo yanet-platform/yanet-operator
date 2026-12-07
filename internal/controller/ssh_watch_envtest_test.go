@@ -106,7 +106,7 @@ func TestExternalSSHConfigMapWatchEnqueuesOnlyItsNamespace(t *testing.T) {
 	observer := &sshWatchObserver{Client: manager.GetClient(), config: configuration, gets: make(chan client.ObjectKey, 32)}
 	store := &configsnapshot.Store{}
 	store.Set(configuration)
-	r := &YanetReconciler{Client: observer, Scheme: scheme, GlobalConfig: store, ManageCertificates: true}
+	r := &YanetReconciler{Client: observer, GlobalConfig: store, ManageCertificates: true}
 	if setupErr := r.SetupWithManager(manager); setupErr != nil {
 		t.Fatal(setupErr)
 	}

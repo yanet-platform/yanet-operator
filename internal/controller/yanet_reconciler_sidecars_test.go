@@ -123,7 +123,7 @@ func TestReconcile_DisabledSidecarServiceStatus(t *testing.T) {
 					objects = append(objects, reviewNode())
 				}
 				r, snapshot := makeReconcilerEnv(t, objects...)
-				shared := &YanetConfigReconciler{Client: r.Client, Scheme: r.Scheme, GlobalConfig: snapshot}
+				shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
 				if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 					t.Fatal(err)
 				}

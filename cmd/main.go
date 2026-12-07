@@ -159,7 +159,6 @@ func main() {
 	globalConfig := &configsnapshot.Store{}
 	if err = (&controller.YanetReconciler{
 		Client:             mgr.GetClient(),
-		Scheme:             mgr.GetScheme(),
 		Recorder:           events.NewRecorderFor(mgr, "yanet-controller"),
 		GlobalConfig:       globalConfig,
 		ManageCertificates: manageCertificates,

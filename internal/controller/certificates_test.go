@@ -37,7 +37,7 @@ func certificateEnvironment(t *testing.T) (*YanetReconciler, *api.Yanet, *corev1
 	}
 	store := &configsnapshot.Store{}
 	store.Set(cfg)
-	return &YanetReconciler{Client: cl, Scheme: scheme, GlobalConfig: store, ManageCertificates: true}, yanet, node
+	return &YanetReconciler{Client: cl, GlobalConfig: store, ManageCertificates: true}, yanet, node
 }
 
 // Publish a configuration change at the API boundary. Fake clients do not bump generation.
