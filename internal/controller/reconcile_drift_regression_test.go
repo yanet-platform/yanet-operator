@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -45,6 +46,53 @@ func reviewDeployments(t *testing.T, r *YanetReconciler) []appsv1.Deployment {
 		t.Fatal(err)
 	}
 	return list.Items
+}
+
+func TestReconcileDeploymentMetadataFollowsPaletteAndPreservesForeignKeys(t *testing.T) {
+	y := reviewInstallation("metadata", "metadata-node")
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "metadata-node", Labels: y.Spec.NodeSelector}}
+	r, _ := makeReconcilerEnv(t, y, node)
+	palette := minimalConfig()
+	palette.Patches = []yanetv1alpha1.NamedPatch{{Name: "metadata", Patch: runtime.RawExtension{
+		Raw: []byte(`{"metadata":{"labels":{"example.com/retract":"yes","example.com/keep":"before"},"annotations":{"example.com/palette":"yes"}}}`),
+	}}}
+	palette.BoxTypes[0].Components.Controlplane.Patches = []string{"metadata"}
+	setConfig(t, r.Client, palette)
+	reconcileAndRead(t, r, y)
+
+	list := &appsv1.DeploymentList{}
+	if err := r.List(t.Context(), list, client.InNamespace(y.Namespace), client.MatchingLabels{manifests.LabelComponent: "controlplane"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 {
+		t.Fatalf("expected one controlplane Deployment, got %d", len(list.Items))
+	}
+	dep := &list.Items[0]
+	if dep.Labels["example.com/retract"] != "yes" || dep.Labels["example.com/keep"] != "before" || dep.Annotations["example.com/palette"] != "yes" {
+		t.Fatalf("palette metadata missing: labels=%v annotations=%v", dep.Labels, dep.Annotations)
+	}
+	dep.Labels["example.com/foreign"] = "label"
+	dep.Annotations["example.com/foreign"] = "annotation"
+	if err := r.Update(t.Context(), dep); err != nil {
+		t.Fatal(err)
+	}
+
+	palette.Patches[0].Patch.Raw = []byte(`{"metadata":{"labels":{"example.com/keep":"after"}}}`)
+	setConfig(t, r.Client, palette)
+	reconcileAndRead(t, r, y)
+	got := &appsv1.Deployment{}
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(dep), got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Labels["example.com/retract"]; ok {
+		t.Errorf("retracted palette label survived: %v", got.Labels)
+	}
+	if _, ok := got.Annotations["example.com/palette"]; ok {
+		t.Errorf("retracted palette annotation survived: %v", got.Annotations)
+	}
+	if got.Labels["example.com/keep"] != "after" || got.Labels["example.com/foreign"] != "label" || got.Annotations["example.com/foreign"] != "annotation" {
+		t.Errorf("expected updated palette label and preserved foreign metadata, got labels=%v annotations=%v", got.Labels, got.Annotations)
+	}
 }
 
 func TestReconcileReviewSelectorSwapReleasesFormerNodes(t *testing.T) {

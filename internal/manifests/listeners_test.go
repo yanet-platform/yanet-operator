@@ -32,10 +32,12 @@ func TestConfigureListeners_SidecarReservedTarget(t *testing.T) {
 		kind     helpers.ComponentKind
 		netlink  bool
 		init     bool
+		primary  bool
 		portName string
 		wantErr  bool
 	}{
-		{name: "enabled sidecar", kind: helpers.KindDataplane, netlink: true, portName: target, wantErr: true},
+		{name: "enabled sidecar", kind: helpers.KindDataplane, netlink: true, primary: true, portName: target, wantErr: true},
+		{name: "enabled sidecar and another regular container", kind: helpers.KindDataplane, netlink: true, portName: target, wantErr: true},
 		{name: "disabled sidecar", kind: helpers.KindDataplane, portName: target, wantErr: true},
 		{name: "disabled sidecar and another native sidecar", kind: helpers.KindDataplane, init: true, portName: target, wantErr: true},
 		{name: "unrelated port", kind: helpers.KindDataplane, portName: "custom"},
@@ -64,12 +66,15 @@ func TestConfigureListeners_SidecarReservedTarget(t *testing.T) {
 				always := corev1.ContainerRestartPolicyAlways
 				other.RestartPolicy = &always
 				pod.InitContainers = append(pod.InitContainers, other)
+			} else if tt.primary {
+				pod.Containers[0].Ports = other.Ports
+				other.Name = pod.Containers[0].Name
 			} else {
 				pod.Containers = append(pod.Containers, other)
 			}
 			err = ConfigureListeners(deployments[0], component)
 			if tt.wantErr {
-				if err == nil || !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), "other") {
+				if err == nil || !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), other.Name) {
 					t.Fatalf("reserved target name must not be captured: %v", err)
 				}
 			} else if err != nil {

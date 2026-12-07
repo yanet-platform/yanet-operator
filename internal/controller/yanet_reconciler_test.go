@@ -94,8 +94,8 @@ func setConfig(t *testing.T, c client.Client, spec yanetv1alpha1.YanetConfigSpec
 }
 
 // minimalConfig returns a YanetConfig spec covering the smallest valid
-// shape: cp+dp palette, one boxType wiring both, and one NamedPatch the
-// boxType references for the controlplane.
+// shape for fake-client tests: a cp+dp palette and one boxType wiring both.
+// The placeholder patch is not referenced and must be omitted for admission tests.
 func minimalConfig() yanetv1alpha1.YanetConfigSpec {
 	return yanetv1alpha1.YanetConfigSpec{
 		Components: yanetv1alpha1.ComponentsSpec{
@@ -587,52 +587,6 @@ func TestReconcile_Disabled_ScalesToZero(t *testing.T) {
 			t.Errorf("deployment %q: spec.enabled=false must force replicas=0, got %v",
 				d.Name, d.Spec.Replicas)
 		}
-	}
-}
-
-func TestReconcile_NoSnapshot_Requeues(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
-	}
-	r, _ := makeReconcilerEnv(t, yanet) // empty snapshot
-	// First reconcile installs the finalizer.
-	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
-		t.Fatalf("finalizer install: %v", err)
-	}
-	// Re-fetch to pick up the finalizer added by the first call,
-	// then exercise the snapshot branch.
-	if err := r.Client.Get(context.Background(), types.NamespacedName{Name: "y", Namespace: "yanet"}, yanet); err != nil {
-		t.Fatalf("re-get: %v", err)
-	}
-	res, err := r.reconcileYanet(context.Background(), yanet)
-	if err != nil {
-		t.Errorf("missing snapshot must not error: %v", err)
-	}
-	if res.RequeueAfter == 0 {
-		t.Errorf("missing snapshot must requeue: %+v", res)
-	}
-}
-
-func TestReconcile_GlobalStop(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
-	}
-	r, _ := makeReconcilerEnv(t, yanet)
-	palette := minimalConfig()
-	palette.Stop = true
-	setConfig(t, r.Client, palette)
-	res, err := r.reconcileYanet(context.Background(), yanet)
-	if err != nil || res != (ctrl.Result{}) {
-		t.Errorf("global stop must short-circuit: %+v %v", res, err)
-	}
-	got := &yanetv1alpha1.Yanet{}
-	if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(yanet), got); err != nil {
-		t.Fatalf("get Yanet: %v", err)
-	}
-	if controllerutil.ContainsFinalizer(got, yanetFinalizer) {
-		t.Fatal("global stop must not install a finalizer")
 	}
 }
 

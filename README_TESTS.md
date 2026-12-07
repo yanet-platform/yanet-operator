@@ -43,9 +43,10 @@ make docker-build
 | `internal/helpers/resolve_test.go` | Box wiring, effective images, overrides and selection |
 | `internal/manifests/*_test.go` | Deployments, patches, Services, listeners, native sidecars and networks |
 | `internal/controller/yanet_reconciler*_test.go` | Reconcile, ownership, errors, throttling, pruning and cleanup |
-| `internal/controller/shared_services*_test.go` | Palette-owned Services, cutover and no-op convergence |
+| `internal/controller/shared_services_test.go` | Palette-owned Services, cutover and no-op convergence |
 | `internal/controller/defaulting_envtest_test.go` | Real API defaults, dry-run normalization, no-op writes and patch removal |
-| `internal/controller/yanet_*_e2e_test.go` | Manager-backed admission, autosync and status |
+| `internal/controller/webhook_test.go` | Manager-backed admission |
+| `internal/controller/yanet_*_e2e_test.go` | Manager-backed autosync and status |
 | `internal/controller/dataplane_networks_envtest_test.go` | Persisted network inheritance/replacement/explicit clear |
 | `deploy/tests/webhooks/run.sh` | Existing Helm CI install/admission/reconcile smoke on kind |
 | `deploy/tests/test_packaging.py` | Rendered TLS/Service/RBAC wiring, chart options and CI failure propagation |

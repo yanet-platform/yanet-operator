@@ -71,9 +71,6 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, config)).Should(Succeed())
 
-			// Give YanetConfigReconciler time to update GlobalConfig snapshot
-			time.Sleep(1000 * time.Millisecond)
-
 			node = &corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   nodeName,
@@ -111,12 +108,12 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
-			Eventually(func() int {
+			Eventually(func() (int, error) {
 				current := &yanetv1alpha1.Yanet{}
 				if err := k8sClient.Get(testContext, types.NamespacedName{Name: "status-synced-v2", Namespace: ns}, current); err != nil {
-					return 0
+					return 0, err
 				}
-				return len(current.Status.Sync.Synced)
+				return len(current.Status.Sync.Synced), nil
 			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0),
 				"Status.Sync.Synced should be populated after reconciliation")
 		})
@@ -132,13 +129,13 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
-			Eventually(func() bool {
+			Eventually(func() (bool, error) {
 				current := &yanetv1alpha1.Yanet{}
 				if err := k8sClient.Get(testContext, types.NamespacedName{Name: "status-nodes-v2", Namespace: ns}, current); err != nil {
-					return false
+					return false, err
 				}
 				_, ok := current.Status.NodesStatus[nodeName]
-				return ok
+				return ok, nil
 			}, 15*time.Second, 500*time.Millisecond).Should(BeTrue(),
 				"Status.NodesStatus should have an entry for the node")
 		})
@@ -154,12 +151,12 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
-			Eventually(func() int {
+			Eventually(func() (int, error) {
 				current := &yanetv1alpha1.Yanet{}
 				if err := k8sClient.Get(testContext, types.NamespacedName{Name: "status-services-v2", Namespace: ns}, current); err != nil {
-					return 0
+					return 0, err
 				}
-				return len(current.Status.Services)
+				return len(current.Status.Services), nil
 			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0),
 				"Status.Services should track generated services")
 		})
@@ -175,12 +172,12 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
-			Eventually(func() int {
+			Eventually(func() (int, error) {
 				current := &yanetv1alpha1.Yanet{}
 				if err := k8sClient.Get(testContext, types.NamespacedName{Name: "status-outofsync-v2", Namespace: ns}, current); err != nil {
-					return 0
+					return 0, err
 				}
-				return len(current.Status.Sync.OutOfSync)
+				return len(current.Status.Sync.OutOfSync), nil
 			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0),
 				"missing deployments must be reported as OutOfSync when autoSync=false")
 
@@ -202,12 +199,12 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
 			// Initially OutOfSync (nothing created).
-			Eventually(func() int {
+			Eventually(func() (int, error) {
 				current := &yanetv1alpha1.Yanet{}
 				if err := k8sClient.Get(testContext, types.NamespacedName{Name: "status-toggle-v2", Namespace: ns}, current); err != nil {
-					return 0
+					return 0, err
 				}
-				return len(current.Status.Sync.OutOfSync)
+				return len(current.Status.Sync.OutOfSync), nil
 			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0))
 
 			// Toggle to true.
@@ -215,12 +212,12 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			yanet.Spec.AutoSync = helpers.PtrBool(true)
 			Expect(k8sClient.Update(testContext, yanet)).Should(Succeed())
 
-			Eventually(func() int {
+			Eventually(func() (int, error) {
 				current := &yanetv1alpha1.Yanet{}
 				if err := k8sClient.Get(testContext, types.NamespacedName{Name: "status-toggle-v2", Namespace: ns}, current); err != nil {
-					return 0
+					return 0, err
 				}
-				return len(current.Status.Sync.Synced)
+				return len(current.Status.Sync.Synced), nil
 			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0),
 				"Status.Sync.Synced should grow after enabling autoSync")
 		})
@@ -265,9 +262,6 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, config)).Should(Succeed())
 
-			// Give YanetConfigReconciler time to update GlobalConfig snapshot
-			time.Sleep(1000 * time.Millisecond)
-
 			n1 = &corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{Name: node1, Labels: map[string]string{selKey: selVal}},
 				Status: corev1.NodeStatus{
@@ -311,12 +305,12 @@ var _ = Describe("Status Reporting E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
-			Eventually(func() int {
+			Eventually(func() (int, error) {
 				current := &yanetv1alpha1.Yanet{}
 				if err := k8sClient.Get(testContext, types.NamespacedName{Name: "multinode-yanet", Namespace: ns}, current); err != nil {
-					return 0
+					return 0, err
 				}
-				return len(current.Status.NodesStatus)
+				return len(current.Status.NodesStatus), nil
 			}, 15*time.Second, 500*time.Millisecond).Should(Equal(2),
 				"Status.NodesStatus should track both nodes")
 

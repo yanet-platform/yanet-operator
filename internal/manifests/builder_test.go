@@ -485,30 +485,6 @@ func TestBuildDeployments_Dataplane_NativeSidecars(t *testing.T) {
 	}
 }
 
-func TestConfigureListenersRejectsTargetPortNameCollision(t *testing.T) {
-	component := &helpers.ResolvedComponent{
-		Kind:  helpers.KindDataplane,
-		Name:  "dataplane",
-		Image: helpers.ResolvedImage{Name: "dataplane", Tag: "v2"},
-		Sidecars: []*helpers.ResolvedComponent{{
-			Kind: helpers.KindSidecar, Name: "discovery", Enabled: true,
-			Image: helpers.ResolvedImage{Name: "netlink", Tag: "v2"},
-		}},
-	}
-	deployments, err := RenderDeployments(ctx(), component, nil)
-	if err != nil {
-		t.Fatalf("BuildDeployments: %v", err)
-	}
-	deployment := deployments[0]
-	deployment.Spec.Template.Spec.Containers[0].Ports = []corev1.ContainerPort{{
-		Name:          deployment.Spec.Template.Spec.InitContainers[0].Ports[0].Name,
-		ContainerPort: 9000,
-	}}
-	if err := ConfigureListeners(deployment, component); err == nil {
-		t.Fatal("duplicate netlink target port name must be rejected")
-	}
-}
-
 // TestBuildDeployments_Controlplane_ShmemBaseline pins the shmem-arena
 // mount + hostIPC the controlplane needs, and asserts it is NOT privileged
 // and gets no device nodes.
@@ -911,33 +887,6 @@ func TestBuildDeployments_BirdAdapter_ContainerNameIsRFC1123(t *testing.T) {
 	}
 }
 
-// TestBuildDeployments_HostPathArgs verifies that source args are passed
-// verbatim without imposing a generic config flag convention.
-func TestBuildDeployments_HostPathArgs(t *testing.T) {
-	c := &helpers.ResolvedComponent{
-		Kind:    helpers.KindDataplane,
-		Name:    "dataplane",
-		Enabled: true,
-		Image:   helpers.ResolvedImage{Name: "dataplane", Tag: "latest"},
-		Config: &yanetv1alpha1.ConfigSource{
-			HostPath: "/etc/yanet2",
-			Args:     []string{"/etc/yanet2/dataplane.yaml"},
-		},
-	}
-	deps, err := BuildDeployments(ctx(), c)
-	if err != nil {
-		t.Fatalf("BuildDeployments: %v", err)
-	}
-	if len(deps) != 1 {
-		t.Fatalf("expected 1 deployment, got %d", len(deps))
-	}
-	args := deps[0].Spec.Template.Spec.Containers[0].Args
-	want := "/etc/yanet2/dataplane.yaml"
-	if len(args) != 1 || args[0] != want {
-		t.Errorf("container Args = %v, want [%q]", args, want)
-	}
-}
-
 func TestBuildDeployments_ConfigSourceArgs(t *testing.T) {
 	tests := []struct {
 		name string
@@ -980,6 +929,9 @@ func TestBuildDeployments_ConfigSourceArgs(t *testing.T) {
 			deployments, err := BuildDeployments(ctx(), component)
 			if err != nil {
 				t.Fatalf("BuildDeployments: %v", err)
+			}
+			if len(deployments) != 1 {
+				t.Fatalf("expected 1 deployment, got %d", len(deployments))
 			}
 			got := deployments[0].Spec.Template.Spec.Containers[0].Args
 			if diff := cmp.Diff(tt.want, got); diff != "" {
