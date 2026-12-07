@@ -108,26 +108,8 @@ func (r *YanetReconciler) updateStatus(
 	})
 }
 
-// reconcileYanet is the entry point of the v1alpha1 reconcile path.
-//
-// Flow:
-//  1. Fetch the cluster-wide YanetConfig snapshot and honour spec.stop
-//     before performing any writes.
-//  2. Manage the finalizer (add on first reconcile, run cleanup +
-//     remove on DeletionTimestamp).
-//  3. Bail out with a requeue when the config snapshot is empty, then honour
-//     spec.enabled.
-//  4. List the nodes matched by Yanet.spec.nodeSelector.
-//  5. Build a PatchRegistry once for the whole reconcile.
-//  6. For each node × component slot in the boxType:
-//     resolve → build deployments → apply patches → CreateOrUpdate.
-//     Inline ConfigMaps are applied first so the Pod can roll them in.
-//     The global UpdateWindow throttles cross-node Deployment updates.
-//  7. Preflight shared Service plans for status reporting. The
-//     YanetConfig controller owns their lifecycle.
-//  8. Prune orphan Deployments / ConfigMaps owned by this Yanet but
-//     no longer in the desired set.
-//  9. Aggregate Pods, compute conditions and write Status.
+// reconcileYanet prepares the installation, resolves a complete plan before
+// applying node workloads, then prunes orphans and publishes observations.
 func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alpha1.Yanet) (result ctrl.Result, reconcileErr error) {
 	defer func() {
 		if errors.Is(reconcileErr, errGlobalStop) || r.checkGlobalStop() != nil {
@@ -136,19 +118,45 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 	}()
 	logger := log.FromContext(ctx).WithValues("yanet", yanet.Name, "namespace", yanet.Namespace)
 
+	cfg, result, err := r.prepareInstallation(ctx, yanet, logger)
+	if cfg == nil || err != nil {
+		return result, err
+	}
+	plan, result, err := r.resolveInstallation(ctx, yanet, cfg, logger)
+	if plan == nil || err != nil {
+		return result, err
+	}
+	progress := applyProgress{
+		desired: newDesiredSet(), missingOperators: make(map[string]struct{}),
+		certificatesIssued: true, credentialsDelivered: true,
+	}
+	nodesStatus := make(map[string]yanetv1alpha1.NodeStatus, len(plan.nodes))
+	for i := range plan.nodes {
+		node := &plan.nodes[i]
+		status, err := r.applyNode(ctx, yanet, plan, node, &progress, logger)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		nodesStatus[node.Name] = status
+	}
+	return r.finishInstallation(ctx, yanet, plan, nodesStatus, &progress, logger)
+}
+
+func (r *YanetReconciler) prepareInstallation(ctx context.Context, yanet *yanetv1alpha1.Yanet, logger logr.Logger) (*yanetv1alpha1.YanetConfigSpec, ctrl.Result, error) {
 	// Global stop is a strict freeze, including finalizer and deletion writes.
 	if _, err := r.GlobalConfig.Refresh(ctx, r.Client); err != nil {
-		return ctrl.Result{}, fmt.Errorf("read YanetConfig before reconcile: %w", err)
+		return nil, ctrl.Result{}, fmt.Errorf("read YanetConfig before reconcile: %w", err)
 	}
 	cfgSpec, configLoaded := r.GlobalConfig.Get()
 	if configLoaded && cfgSpec.Stop {
 		logger.Info("YanetConfig.spec.stop is true, skipping reconcile")
-		return ctrl.Result{}, nil
+		return nil, ctrl.Result{}, nil
 	}
 
 	// Finalizer / deletion handling ----------------------------
 	if !yanet.DeletionTimestamp.IsZero() {
-		return r.handleYanetDeletion(ctx, yanet, logger)
+		result, err := r.handleYanetDeletion(ctx, yanet, logger)
+		return nil, result, err
 	}
 	installationEnabled := helpers.BoolValue(yanet.Spec.Enabled, true)
 	autoSync := helpers.BoolValue(yanet.Spec.AutoSync, false)
@@ -159,22 +167,22 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 				setConditionsDegraded(fresh, "BoxTypeNotFound", err.Error())
 				setCertificateConditionsUnknown(fresh, cfgSpec.Certificates != nil, "BoxTypeNotFound", err.Error())
 			})
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(drainErr, statusErr)
+			return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(drainErr, statusErr)
 		}
 	}
 	if !controllerutil.ContainsFinalizer(yanet, yanetFinalizer) {
 		controllerutil.AddFinalizer(yanet, yanetFinalizer)
 		if err := r.checkGlobalStop(); err != nil {
-			return ctrl.Result{}, err
+			return nil, ctrl.Result{}, err
 		}
 		if err := r.Update(ctx, yanet); err != nil {
 			logger.Error(err, "failed to add finalizer")
-			return ctrl.Result{}, err
+			return nil, ctrl.Result{}, err
 		}
 		// Explicitly schedule the follow-up rather than relying only on the
 		// finalizer update's watch event. A short delay gives the cache time to
 		// observe the write without treating successful initialization as an error.
-		return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		return nil, ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 	}
 
 	// spec.enabled is a "scale-to-zero" switch, not a reconcile
@@ -195,15 +203,33 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		}); uerr != nil {
 			logger.Info("status update failed (continuing)", "error", uerr)
 		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	cfg := &yanetv1alpha1.YanetConfig{Spec: cfgSpec}
+	return &cfgSpec, ctrl.Result{}, nil
+}
 
+type installationPlan struct {
+	cfg               *yanetv1alpha1.YanetConfigSpec
+	enabled, autoSync bool
+	nodes             []corev1.Node
+	wired             []helpers.ComponentRef
+	owner             metav1.OwnerReference
+	pullPolicy        corev1.PullPolicy
+	updateWindow      time.Duration
+	online            onlinePolicyPlan
+	servicePlans      map[string]manifests.ServicePlan
+	certificatePlans  map[string]manifests.CertificatePlan
+	workloadsByNode   map[string][]renderedWorkload
+}
+
+func (r *YanetReconciler) resolveInstallation(ctx context.Context, yanet *yanetv1alpha1.Yanet, cfg *yanetv1alpha1.YanetConfigSpec, logger logr.Logger) (*installationPlan, ctrl.Result, error) {
+	installationEnabled := helpers.BoolValue(yanet.Spec.Enabled, true)
+	autoSync := helpers.BoolValue(yanet.Spec.AutoSync, false)
 	// Resolve the selected box before validating per-installation overrides and
 	// surface a distinct "BoxTypeNotFound" reason on the status (the
 	// downstream EnabledComponentsForBox would otherwise conflate
 	// missing boxType with a malformed one under "BoxTypeInvalid").
-	box, err := helpers.FindBoxType(&cfg.Spec, yanet.Spec.BoxType)
+	box, err := helpers.FindBoxType(cfg, yanet.Spec.BoxType)
 	if err != nil {
 		logger.Error(err, "boxType resolution failed")
 		if r.Recorder != nil && r.checkGlobalStop() == nil {
@@ -212,15 +238,15 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		}
 		if uerr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
 			setConditionsDegraded(fresh, "BoxTypeNotFound", err.Error())
-			setCertificateConditionsUnknown(fresh, cfg.Spec.Certificates != nil, "BoxTypeNotFound", err.Error())
+			setCertificateConditionsUnknown(fresh, cfg.Certificates != nil, "BoxTypeNotFound", err.Error())
 		}); uerr != nil {
 			logger.Info("status update failed (continuing)", "error", uerr)
 		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	overrideErr := yanetv1alpha1.ValidateEffectiveYanetComponentOverrides(
 		yanet.Spec.Components,
-		&cfg.Spec.Components,
+		&cfg.Components,
 		box,
 	)
 	if overrideErr != nil {
@@ -241,10 +267,10 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		}); uerr != nil {
 			logger.Info("status update failed (continuing)", "error", uerr)
 		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	wired, err := helpers.EnabledComponentsForBox(&cfg.Spec, yanet.Spec.BoxType)
+	wired, err := helpers.EnabledComponentsForBox(cfg, yanet.Spec.BoxType)
 	if err != nil {
 		logger.Error(err, "could not enumerate boxType components")
 		if r.Recorder != nil && r.checkGlobalStop() == nil {
@@ -256,18 +282,18 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		}); uerr != nil {
 			logger.Info("status update failed (continuing)", "error", uerr)
 		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
 	nodes, err := r.listNodesForYanet(ctx, yanet)
 	if err != nil {
 		logger.Error(err, "node listing failed")
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	if len(nodes) == 0 {
 		logger.Info("no nodes matched spec.nodeSelector; nothing to do")
 	}
-	registry := manifests.NewPatchRegistry(cfg.Spec.Patches)
+	registry := manifests.NewPatchRegistry(cfg.Patches)
 	owner := metav1.OwnerReference{
 		APIVersion:         yanet.APIVersion,
 		Kind:               yanet.Kind,
@@ -281,14 +307,14 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		owner.Kind = "Yanet"
 	}
 
-	updateWindow := time.Duration(cfg.Spec.UpdateWindow) * time.Second
-	pullPolicy := cfg.Spec.Images.PullPolicy
+	updateWindow := time.Duration(cfg.UpdateWindow) * time.Second
+	pullPolicy := cfg.Images.PullPolicy
 	if pullPolicy == "" {
 		pullPolicy = corev1.PullIfNotPresent
 	}
 
 	servicePlans, certificatePlans, workloadsByNode, preflightErr := r.preflightResources(
-		ctx, &cfg.Spec, yanet, nodes, wired, installationEnabled, pullPolicy, owner, registry,
+		ctx, cfg, yanet, nodes, wired, installationEnabled, pullPolicy, owner, registry,
 	)
 	var online onlinePolicyPlan
 	if preflightErr == nil {
@@ -299,21 +325,21 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 			}
 			statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
 				setConditionsDegraded(fresh, "NodeSelectionConflict", conflictErr.Error())
-				setCertificateConditionsUnknown(fresh, cfg.Spec.Certificates != nil, "NodeSelectionConflict", conflictErr.Error())
+				setCertificateConditionsUnknown(fresh, cfg.Certificates != nil, "NodeSelectionConflict", conflictErr.Error())
 			})
 			var cleanupErr error
 			var nodeConflict *nodeSelectionConflict
 			if autoSync && errors.As(conflictErr, &nodeConflict) {
 				cleanupErr = r.pruneConflictingDeployments(ctx, yanet, nodeConflict, logger)
 			}
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(statusErr, cleanupErr)
+			return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(statusErr, cleanupErr)
 		}
 	}
 	if preflightErr == nil && installationEnabled {
 		preflightErr = r.verifyOnlinePolicyTargets(ctx, yanet, workloadsByNode)
-		if preflightErr == nil && cfg.Spec.Certificates != nil {
+		if preflightErr == nil && cfg.Certificates != nil {
 			online, preflightErr = r.prepareOnlinePolicy(ctx, yanet,
-				certificatesForWiredComponents(cfg.Spec.Certificates, wired), nodes, certificatePlans)
+				certificatesForWiredComponents(cfg.Certificates, wired), nodes, certificatePlans)
 		}
 	}
 	if preflightErr != nil {
@@ -323,267 +349,276 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		}
 		statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
 			setConditionsDegraded(fresh, "ResourcePreflightFailed", preflightErr.Error())
-			setCertificateConditionsUnknown(fresh, cfg.Spec.Certificates != nil, "ResourcePreflightFailed", preflightErr.Error())
+			setCertificateConditionsUnknown(fresh, cfg.Certificates != nil, "ResourcePreflightFailed", preflightErr.Error())
 		})
 		var releaseErr error
 		var unavailable *sshPolicyUnavailableError
 		if autoSync && errors.As(preflightErr, &unavailable) {
 			releaseErr = r.pruneReleasedOnlineNodes(ctx, yanet, logger)
 		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(preflightErr, statusErr, releaseErr)
+		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(preflightErr, statusErr, releaseErr)
 	}
-	var reconcileErrs []error
-	nodesStatus := make(map[string]yanetv1alpha1.NodeStatus, len(nodes))
-	desired := newDesiredSet()
-	missingOperators := map[string]struct{}{}
-	syncWaiting := false
-	certificatesIssued, credentialsDelivered := true, true
-	var earliestRequeue time.Duration
-	certificateObservationFailed := false
+	return &installationPlan{
+		cfg: cfg, enabled: installationEnabled, autoSync: autoSync,
+		nodes: nodes, wired: wired, owner: owner, pullPolicy: pullPolicy,
+		updateWindow: updateWindow, online: online, servicePlans: servicePlans,
+		certificatePlans: certificatePlans, workloadsByNode: workloadsByNode,
+	}, ctrl.Result{}, nil
+}
 
-	// per-node × per-component reconcile loop ------------------
-	for i := range nodes {
-		node := &nodes[i]
-		ns := yanetv1alpha1.NodeStatus{
-			NodeName:    node.Name,
-			Deployments: map[string]string{},
-		}
-		buildCtx := manifests.BuildContext{
-			YanetName:       yanet.Name,
-			Namespace:       yanet.Namespace,
-			BoxType:         yanet.Spec.BoxType,
-			NodeName:        node.Name,
-			NodeUID:         string(node.UID),
-			Certificates:    cfg.Spec.Certificates,
-			NodeAllocatable: node.Status.Allocatable,
-			PullPolicy:      pullPolicy,
-			PullSecrets:     cfg.Spec.Images.PullSecrets,
-			OwnerRef:        owner,
-		}
-		buildCtx, err = manifests.WithRuntimeNetwork(buildCtx, &cfg.Spec, &yanet.Spec)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		certificatePlan := certificatePlans[node.Name]
-		if delivery := certificatePlan.PolicyDelivery; delivery != nil {
-			desired.Deployments[delivery.Name] = struct{}{}
-			desired.ConfigMaps[manifests.PolicyConfigMapName(string(yanet.UID), string(node.UID))] = struct{}{}
-			if !installationEnabled {
-				state, drainErr := r.drainCredentialWorkload(ctx, delivery, autoSync)
-				ns.Deployments[delivery.Name] = state
-				if drainErr != nil {
-					reconcileErrs = append(reconcileErrs, drainErr)
-				}
+type applyProgress struct {
+	desired                                                                desiredSet
+	syncWaiting                                                            bool
+	earliestRequeue                                                        time.Duration
+	certificatesIssued, credentialsDelivered, certificateObservationFailed bool
+	missingOperators                                                       map[string]struct{}
+	reconcileErrs                                                          []error
+}
+
+func (p *applyProgress) requeueAtMost(delay time.Duration) {
+	if delay > 0 && (p.earliestRequeue == 0 || delay < p.earliestRequeue) {
+		p.earliestRequeue = delay
+	}
+}
+
+func nodeBuildContext(yanet *yanetv1alpha1.Yanet, node *corev1.Node, cfg *yanetv1alpha1.YanetConfigSpec, certificates *yanetv1alpha1.CertificateManagementSpec, pullPolicy corev1.PullPolicy, owner metav1.OwnerReference) (manifests.BuildContext, error) {
+	return manifests.WithRuntimeNetwork(manifests.BuildContext{
+		YanetName: yanet.Name, Namespace: yanet.Namespace, BoxType: yanet.Spec.BoxType,
+		NodeName: node.Name, NodeUID: string(node.UID), NodeAllocatable: node.Status.Allocatable,
+		Certificates: certificates, PullPolicy: pullPolicy, PullSecrets: cfg.Images.PullSecrets, OwnerRef: owner,
+	}, cfg, &yanet.Spec)
+}
+
+func (r *YanetReconciler) applyNode(ctx context.Context, yanet *yanetv1alpha1.Yanet, plan *installationPlan, node *corev1.Node, progress *applyProgress, logger logr.Logger) (yanetv1alpha1.NodeStatus, error) {
+	ns := yanetv1alpha1.NodeStatus{
+		NodeName:    node.Name,
+		Deployments: map[string]string{},
+	}
+	buildCtx, err := nodeBuildContext(yanet, node, plan.cfg, plan.cfg.Certificates, plan.pullPolicy, plan.owner)
+	if err != nil {
+		return ns, err
+	}
+	credentialsReady := r.applyNodeCredentials(ctx, yanet, plan, node, &ns, progress, logger)
+	r.applyNodeComponents(ctx, yanet, plan, node, buildCtx, credentialsReady, &ns, progress, logger)
+	return ns, nil
+}
+
+func (r *YanetReconciler) applyNodeCredentials(ctx context.Context, yanet *yanetv1alpha1.Yanet, plan *installationPlan, node *corev1.Node, ns *yanetv1alpha1.NodeStatus, progress *applyProgress, logger logr.Logger) bool {
+	certificatePlan := plan.certificatePlans[node.Name]
+	if delivery := certificatePlan.PolicyDelivery; delivery != nil {
+		progress.desired.Deployments[delivery.Name] = struct{}{}
+		progress.desired.ConfigMaps[manifests.PolicyConfigMapName(string(yanet.UID), string(node.UID))] = struct{}{}
+		if !plan.enabled {
+			state, drainErr := r.drainCredentialWorkload(ctx, delivery, plan.autoSync)
+			ns.Deployments[delivery.Name] = state
+			if drainErr != nil {
+				progress.reconcileErrs = append(progress.reconcileErrs, drainErr)
+			}
+		} else {
+			drift, projectionErr := r.applyOnlinePolicy(ctx, yanet, node, plan.online, plan.autoSync)
+			state := "error"
+			if projectionErr != nil {
+				// The projected volume cannot attest Kubernetes ownership.
+				// Do not launch a writer against a rejected object.
+				progress.reconcileErrs = append(progress.reconcileErrs, projectionErr)
 			} else {
-				drift, projectionErr := r.applyOnlinePolicy(ctx, yanet, node, online, autoSync)
-				state := "error"
-				if projectionErr != nil {
-					// The projected volume cannot attest Kubernetes ownership.
-					// Do not launch a writer against a rejected object.
-					reconcileErrs = append(reconcileErrs, projectionErr)
-				} else {
-					var applyErr error
-					state, _, applyErr = r.applyDeployment(ctx, delivery, autoSync, 0, node.Name, logger)
-					if applyErr != nil {
-						reconcileErrs = append(reconcileErrs, applyErr)
-					}
-					if drift && state == "synced" {
-						state = "out-of-sync (policy projection)"
-					}
+				var applyErr error
+				state, _, applyErr = r.applyDeployment(ctx, delivery, plan.autoSync, 0, node.Name, logger)
+				if applyErr != nil {
+					progress.reconcileErrs = append(progress.reconcileErrs, applyErr)
 				}
-				ns.Deployments[delivery.Name] = state
+				if drift && state == "synced" {
+					state = "out-of-sync (policy projection)"
+				}
+			}
+			ns.Deployments[delivery.Name] = state
+		}
+	}
+	credentialsReady, certErr := r.applyCertificates(ctx, yanet, certificatePlan, plan.autoSync)
+	progress.certificatesIssued = progress.certificatesIssued && credentialsReady && certErr == nil
+	if certErr != nil {
+		progress.certificateObservationFailed = true
+		progress.credentialsDelivered = false
+		progress.reconcileErrs = append(progress.reconcileErrs, certErr)
+		ns.Deployments["credential-delivery"] = "error"
+	}
+	for _, certificate := range certificatePlan.Certificates {
+		progress.desired.Certificates[certificate.GetName()] = struct{}{}
+	}
+	if delivery := certificatePlan.Delivery; delivery != nil {
+		progress.desired.Deployments[delivery.Name] = struct{}{}
+		if !plan.enabled {
+			progress.credentialsDelivered = false
+			state, drainErr := r.drainCredentialWorkload(ctx, delivery, plan.autoSync)
+			ns.Deployments[delivery.Name] = state
+			if drainErr != nil {
+				progress.reconcileErrs = append(progress.reconcileErrs, drainErr)
+			}
+		} else if plan.enabled && (!credentialsReady || certErr != nil) {
+			// Wait for desired issuance before changing credential delivery.
+			progress.credentialsDelivered = false
+			state := syncWaitingCredentials
+			if !plan.autoSync {
+				state = "out-of-sync (credentials)"
+			}
+			if certErr != nil {
+				state = "error"
+			}
+			ns.Deployments[delivery.Name] = state
+			progress.syncWaiting = plan.autoSync || progress.syncWaiting
+			progress.requeueAtMost(5 * time.Second)
+		} else {
+			state, requeue, applyErr := r.applyDeployment(ctx, delivery, plan.autoSync, plan.updateWindow, node.Name, logger)
+			if applyErr != nil {
+				progress.reconcileErrs = append(progress.reconcileErrs, applyErr)
+			}
+			ready, readyErr := r.certificateDeliveryReady(ctx, delivery)
+			progress.credentialsDelivered = progress.credentialsDelivered && ready && readyErr == nil && state == "synced" && applyErr == nil
+			if readyErr != nil {
+				progress.reconcileErrs = append(progress.reconcileErrs, readyErr)
+			}
+			credentialsReady = credentialsReady && ready && state == "synced" && certErr == nil && applyErr == nil
+			if state == "synced" && !credentialsReady && plan.enabled {
+				state = syncWaitingCredentials
+			}
+			ns.Deployments[delivery.Name] = state
+			if state == "sync-waiting" || state == syncWaitingCredentials {
+				progress.syncWaiting = true
+				if requeue == 0 {
+					requeue = 5 * time.Second
+				}
+			}
+			progress.requeueAtMost(requeue)
+		}
+	}
+
+	return credentialsReady
+}
+
+func (r *YanetReconciler) applyNodeComponents(ctx context.Context, yanet *yanetv1alpha1.Yanet, plan *installationPlan, node *corev1.Node, buildCtx manifests.BuildContext, credentialsReady bool, ns *yanetv1alpha1.NodeStatus, progress *applyProgress, logger logr.Logger) {
+	for _, ref := range plan.wired {
+		rc, rerr := helpers.ResolveBoxComponent(plan.cfg, &yanet.Spec, ref.Kind, ref.OperatorName)
+		if rerr != nil {
+			logger.Error(rerr, "resolve failed", "kind", ref.Kind, "operator", ref.OperatorName)
+			progress.reconcileErrs = append(progress.reconcileErrs, rerr)
+			continue
+		}
+		if rc == nil {
+			if ref.OperatorName != "" {
+				progress.missingOperators[ref.OperatorName] = struct{}{}
+			}
+			continue
+		}
+		if rc.IsColocated() {
+			continue
+		}
+		rc.Enabled = rc.Enabled && plan.enabled
+
+		// Apply the preflighted workloads.
+		var deployments []*appsv1.Deployment
+		for _, workload := range plan.workloadsByNode[node.Name] {
+			if workload.component.Kind == rc.Kind && workload.component.Name == rc.Name {
+				deployments = append(deployments, workload.deployment)
+				progress.desired.Deployments[workload.deployment.Name] = struct{}{}
 			}
 		}
-		credentialsReady, certErr := r.applyCertificates(ctx, yanet, certificatePlan, autoSync)
-		certificatesIssued = certificatesIssued && credentialsReady && certErr == nil
-		if certErr != nil {
-			certificateObservationFailed = true
-			credentialsDelivered = false
-			reconcileErrs = append(reconcileErrs, certErr)
-			ns.Deployments["credential-delivery"] = "error"
+		// Pruning must use desired names, even when an apply fails.
+		for name := range manifests.InlineConfigMaps(buildCtx, rc) {
+			progress.desired.ConfigMaps[name] = struct{}{}
 		}
-		for _, certificate := range certificatePlan.Certificates {
-			desired.Certificates[certificate.GetName()] = struct{}{}
+		_, configDrift, cmErr := r.applyInlineConfigMaps(ctx, yanet, buildCtx, rc, plan.autoSync)
+		if cmErr != nil {
+			progress.reconcileErrs = append(progress.reconcileErrs, cmErr)
+			continue
 		}
-		if delivery := certificatePlan.Delivery; delivery != nil {
-			desired.Deployments[delivery.Name] = struct{}{}
-			if !installationEnabled {
-				credentialsDelivered = false
-				state, drainErr := r.drainCredentialWorkload(ctx, delivery, autoSync)
-				ns.Deployments[delivery.Name] = state
+		for _, d := range deployments {
+			if ref.Kind == helpers.KindControlplane {
+				ns.NumaCount++
+			}
+			normalizeDeploymentReplicas(d, rc.Enabled, plan.enabled)
+			if !plan.enabled && plan.cfg.Certificates != nil {
+				// Drain existing workloads without replacing their templates.
+				state, drainErr := r.drainCredentialWorkload(ctx, d, plan.autoSync)
+				ns.Deployments[d.Name] = state
+				progress.desired.Deployments[d.Name] = struct{}{}
 				if drainErr != nil {
-					reconcileErrs = append(reconcileErrs, drainErr)
+					progress.reconcileErrs = append(progress.reconcileErrs, drainErr)
 				}
-			} else if installationEnabled && (!credentialsReady || certErr != nil) {
-				// Wait for desired issuance before changing credential delivery.
-				credentialsDelivered = false
+				continue
+			}
+			if manifests.RequiresCertificateDelivery(d) && !credentialsReady && d.Spec.Replicas != nil && *d.Spec.Replicas > 0 {
+				// Preserve an existing workload while issuance/delivery is pending.
+				// Scale-to-zero and cleanup never wait for a certificate.
 				state := syncWaitingCredentials
-				if !autoSync {
+				if !plan.autoSync {
 					state = "out-of-sync (credentials)"
 				}
-				if certErr != nil {
-					state = "error"
-				}
-				ns.Deployments[delivery.Name] = state
-				syncWaiting = autoSync || syncWaiting
-				if earliestRequeue == 0 || earliestRequeue > 5*time.Second {
-					earliestRequeue = 5 * time.Second
-				}
-			} else {
-				state, requeue, applyErr := r.applyDeployment(ctx, delivery, autoSync, updateWindow, node.Name, logger)
-				if applyErr != nil {
-					reconcileErrs = append(reconcileErrs, applyErr)
-				}
-				ready, readyErr := r.certificateDeliveryReady(ctx, delivery)
-				credentialsDelivered = credentialsDelivered && ready && readyErr == nil && state == "synced" && applyErr == nil
-				if readyErr != nil {
-					reconcileErrs = append(reconcileErrs, readyErr)
-				}
-				credentialsReady = credentialsReady && ready && state == "synced" && certErr == nil && applyErr == nil
-				if state == "synced" && !credentialsReady && installationEnabled {
-					state = syncWaitingCredentials
-				}
-				ns.Deployments[delivery.Name] = state
-				if state == "sync-waiting" || state == syncWaitingCredentials {
-					syncWaiting = true
-					if requeue == 0 {
-						requeue = 5 * time.Second
-					}
-				}
-				if requeue > 0 && (earliestRequeue == 0 || requeue < earliestRequeue) {
-					earliestRequeue = requeue
-				}
-			}
-		}
-
-		for _, ref := range wired {
-			rc, rerr := helpers.ResolveBoxComponent(&cfg.Spec, &yanet.Spec, ref.Kind, ref.OperatorName)
-			if rerr != nil {
-				logger.Error(rerr, "resolve failed", "kind", ref.Kind, "operator", ref.OperatorName)
-				reconcileErrs = append(reconcileErrs, rerr)
-				continue
-			}
-			if rc == nil {
-				if ref.OperatorName != "" {
-					missingOperators[ref.OperatorName] = struct{}{}
-				}
-				continue
-			}
-			if rc.IsColocated() {
-				continue
-			}
-			rc.Enabled = rc.Enabled && installationEnabled
-
-			// Apply the preflighted workloads.
-			var deployments []*appsv1.Deployment
-			for _, workload := range workloadsByNode[node.Name] {
-				if workload.component.Kind == rc.Kind && workload.component.Name == rc.Name {
-					deployments = append(deployments, workload.deployment)
-					desired.Deployments[workload.deployment.Name] = struct{}{}
-				}
-			}
-			// Pruning must use desired names, even when an apply fails.
-			for name := range manifests.InlineConfigMaps(buildCtx, rc) {
-				desired.ConfigMaps[name] = struct{}{}
-			}
-			_, configDrift, cmErr := r.applyInlineConfigMaps(ctx, yanet, buildCtx, rc, autoSync)
-			if cmErr != nil {
-				reconcileErrs = append(reconcileErrs, cmErr)
-				continue
-			}
-			for _, d := range deployments {
-				if ref.Kind == helpers.KindControlplane {
-					ns.NumaCount++
-				}
-				normalizeDeploymentReplicas(d, rc.Enabled, installationEnabled)
-				if !installationEnabled && cfg.Spec.Certificates != nil {
-					// Drain existing workloads without replacing their templates.
-					state, drainErr := r.drainCredentialWorkload(ctx, d, autoSync)
-					ns.Deployments[d.Name] = state
-					desired.Deployments[d.Name] = struct{}{}
-					if drainErr != nil {
-						reconcileErrs = append(reconcileErrs, drainErr)
-					}
-					continue
-				}
-				if manifests.RequiresCertificateDelivery(d) && !credentialsReady && d.Spec.Replicas != nil && *d.Spec.Replicas > 0 {
-					// Preserve an existing workload while issuance/delivery is pending.
-					// Scale-to-zero and cleanup never wait for a certificate.
-					state := syncWaitingCredentials
-					if !autoSync {
-						state = "out-of-sync (credentials)"
-					}
-					ns.Deployments[d.Name] = state
-					desired.Deployments[d.Name] = struct{}{}
-					syncWaiting = autoSync || syncWaiting
-					if earliestRequeue == 0 || earliestRequeue > 5*time.Second {
-						earliestRequeue = 5 * time.Second
-					}
-					continue
-				}
-				state, requeue, applyErr := r.applyDeployment(ctx, d, autoSync, updateWindow, node.Name, logger)
-				if configDrift && state == "synced" {
-					state = "out-of-sync (inline config)"
-				}
 				ns.Deployments[d.Name] = state
-				desired.Deployments[d.Name] = struct{}{}
-				if applyErr != nil {
-					reconcileErrs = append(reconcileErrs, applyErr)
+				progress.desired.Deployments[d.Name] = struct{}{}
+				progress.syncWaiting = plan.autoSync || progress.syncWaiting
+				progress.requeueAtMost(5 * time.Second)
+				continue
+			}
+			state, requeue, applyErr := r.applyDeployment(ctx, d, plan.autoSync, plan.updateWindow, node.Name, logger)
+			if configDrift && state == "synced" {
+				state = "out-of-sync (inline config)"
+			}
+			ns.Deployments[d.Name] = state
+			progress.desired.Deployments[d.Name] = struct{}{}
+			if applyErr != nil {
+				progress.reconcileErrs = append(progress.reconcileErrs, applyErr)
+			}
+			if state == "sync-waiting" {
+				progress.syncWaiting = true
+			}
+			if requeue > 0 {
+				if r.Recorder != nil && r.checkGlobalStop() == nil {
+					r.Recorder.Eventf(yanet, nil, corev1.EventTypeNormal, "UpdateThrottled", "Update",
+						"Deployment %s waiting %s for UpdateWindow on node %s",
+						d.Name, requeue.String(), node.Name)
 				}
-				if state == "sync-waiting" {
-					syncWaiting = true
-				}
-				if requeue > 0 {
-					if r.Recorder != nil && r.checkGlobalStop() == nil {
-						r.Recorder.Eventf(yanet, nil, corev1.EventTypeNormal, "UpdateThrottled", "Update",
-							"Deployment %s waiting %s for UpdateWindow on node %s",
-							d.Name, requeue.String(), node.Name)
-					}
-					if earliestRequeue == 0 || requeue < earliestRequeue {
-						earliestRequeue = requeue
-					}
-				}
+				progress.requeueAtMost(requeue)
 			}
 		}
-		nodesStatus[node.Name] = ns
 	}
+}
 
+func (r *YanetReconciler) finishInstallation(ctx context.Context, yanet *yanetv1alpha1.Yanet, plan *installationPlan, nodesStatus map[string]yanetv1alpha1.NodeStatus, state *applyProgress, logger logr.Logger) (ctrl.Result, error) {
 	// Shared Services are reconciled by YanetConfigReconciler. Keep the
 	// expected names in this installation's status.
-	serviceNames := make([]string, 0, len(servicePlans))
-	for name := range servicePlans {
+	serviceNames := make([]string, 0, len(plan.servicePlans))
+	for name := range plan.servicePlans {
 		serviceNames = append(serviceNames, name)
 	}
 	sort.Strings(serviceNames)
 	pods, version, podErr := collectPods(ctx, r.Client, yanet)
 	if podErr != nil {
-		reconcileErrs = append(reconcileErrs, podErr)
+		state.reconcileErrs = append(state.reconcileErrs, podErr)
 		// Preserve the last observation when the API could not be read.
 		pods, version = yanet.Status.Pods, yanet.Status.Version
 	}
-	setCertificateConditions(yanet, cfg.Spec.Certificates != nil, certificatesIssued, credentialsDelivered)
-	if len(reconcileErrs) > 0 {
-		reconcileErr := errors.Join(reconcileErrs...)
-		if !certificateObservationFailed && onlyConflicts(reconcileErr) {
-			// A stale API/cache observation is not an installation failure.
-			logger.V(1).Info("Resource version changed while applying workloads; retrying")
-			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-		}
-		yanet.Status.NodesStatus = nodesStatus
-		yanet.Status.Services = serviceNames
-		yanet.Status.Sync = aggregateSyncStatus(nodesStatus)
-		yanet.Status.Pods = pods
-		yanet.Status.Version = version
-		setConditionsDegraded(yanet, "ReconcileFailed", reconcileErr.Error())
+	setCertificateConditions(yanet, plan.cfg.Certificates != nil, state.certificatesIssued, state.credentialsDelivered)
+	reportFailure := func(err error) (ctrl.Result, error) {
+		setInstallationObservations(yanet, nodesStatus, serviceNames, pods, version)
+		setConditionsDegraded(yanet, "ReconcileFailed", err.Error())
 		desiredStatus := yanet.Status
 		statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
 			fresh.Status = desiredStatus
 		})
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(reconcileErr, statusErr)
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(err, statusErr)
+	}
+	if len(state.reconcileErrs) > 0 {
+		reconcileErr := errors.Join(state.reconcileErrs...)
+		if !state.certificateObservationFailed && onlyConflicts(reconcileErr) {
+			// A stale API/cache observation is not an installation failure.
+			logger.V(1).Info("Resource version changed while applying workloads; retrying")
+			return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+		}
+		return reportFailure(reconcileErr)
 	}
 
 	// 8. Orphan cleanup ----------------------------------------
-	pruned, err := r.pruneOrphans(ctx, yanet, desired, autoSync, logger)
+	pruned, err := r.pruneOrphans(ctx, yanet, state.desired, plan.autoSync, logger)
 	if err != nil {
 		err = fmt.Errorf("prune orphans: %w", err)
 	}
@@ -604,26 +639,12 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 	}
 	if err != nil {
 		logger.Error(err, "reconcile incomplete after orphan cleanup")
-		yanet.Status.NodesStatus = nodesStatus
-		yanet.Status.Services = serviceNames
-		yanet.Status.Sync = aggregateSyncStatus(nodesStatus)
-		yanet.Status.Pods = pods
-		yanet.Status.Version = version
-		setConditionsDegraded(yanet, "ReconcileFailed", err.Error())
-		desiredStatus := yanet.Status
-		statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
-			fresh.Status = desiredStatus
-		})
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(err, statusErr)
+		return reportFailure(err)
 	}
 
 	// 9. Status -------------------------------------------------
-	yanet.Status.NodesStatus = nodesStatus
-	yanet.Status.Services = serviceNames
-	yanet.Status.Sync = aggregateSyncStatus(nodesStatus)
-	yanet.Status.Pods = pods
-	yanet.Status.Version = version
-	yanet.Status.Conditions = computeConditions(yanet, missingOperators)
+	setInstallationObservations(yanet, nodesStatus, serviceNames, pods, version)
+	yanet.Status.Conditions = computeConditions(yanet, state.missingOperators)
 	if len(pruned.RetainedConfigMaps) > 0 {
 		sort.Strings(pruned.RetainedConfigMaps)
 		setConditionsDegraded(yanet, "OrphansRetained", fmt.Sprintf("ConfigMaps retained with autoSync=false: %v", pruned.RetainedConfigMaps))
@@ -644,13 +665,21 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	if syncWaiting {
-		if earliestRequeue == 0 {
-			earliestRequeue = updateWindow
+	if state.syncWaiting {
+		if state.earliestRequeue == 0 {
+			state.earliestRequeue = plan.updateWindow
 		}
-		return ctrl.Result{RequeueAfter: earliestRequeue}, nil
+		return ctrl.Result{RequeueAfter: state.earliestRequeue}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+func setInstallationObservations(yanet *yanetv1alpha1.Yanet, nodes map[string]yanetv1alpha1.NodeStatus, services []string, pods map[corev1.PodPhase][]string, version string) {
+	yanet.Status.NodesStatus = nodes
+	yanet.Status.Services = services
+	yanet.Status.Sync = aggregateSyncStatus(nodes)
+	yanet.Status.Pods = pods
+	yanet.Status.Version = version
 }
 
 // preflightResources resolves and validates every effective component
@@ -715,20 +744,7 @@ func (r *YanetReconciler) preflightResources(
 	for i := range nodes {
 		node := &nodes[i]
 		var workloads []renderedWorkload
-		buildCtx := manifests.BuildContext{
-			YanetName:       yanet.Name,
-			Namespace:       yanet.Namespace,
-			BoxType:         yanet.Spec.BoxType,
-			NodeName:        node.Name,
-			NodeUID:         string(node.UID),
-			Certificates:    boxCertificates,
-			PullPolicy:      pullPolicy,
-			PullSecrets:     cfg.Images.PullSecrets,
-			OwnerRef:        owner,
-			NodeAllocatable: node.Status.Allocatable,
-		}
-		var err error
-		buildCtx, err = manifests.WithRuntimeNetwork(buildCtx, cfg, &yanet.Spec)
+		buildCtx, err := nodeBuildContext(yanet, node, cfg, boxCertificates, pullPolicy, owner)
 		if err != nil {
 			return nil, nil, nil, err
 		}
