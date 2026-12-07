@@ -66,46 +66,22 @@ func onlyConflicts(err error) bool {
 	return apierrors.IsConflict(err)
 }
 
-// updateStatus fetches the latest version of the Yanet CR and
-// applies the given mutator to its in-memory copy, then writes Status
-// via Status().Update wrapped in retry.RetryOnConflict to handle the
-// 409 Conflict that occurs when another writer (or another replica)
-// changed the resourceVersion in between Get and Update.
-//
-// The mutator MUST only mutate the .Status subtree; spec mutations
-// will be silently dropped because we use the status subresource.
-//
-// On success the original `yanet` argument's Status is also synced to
-// the freshly written values so downstream code observing the local
-// object sees the same state as the API server.
+// updateStatus patches only changes to the status observed by this reconcile.
+// The mutator must only change Status.
 func (r *YanetReconciler) updateStatus(
 	ctx context.Context,
 	yanet *yanetv1alpha1.Yanet,
 	mutate func(*yanetv1alpha1.Yanet),
 ) error {
-	key := types.NamespacedName{Name: yanet.Name, Namespace: yanet.Namespace}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		fresh := &yanetv1alpha1.Yanet{}
-		if err := r.Client.Get(ctx, key, fresh); err != nil {
-			return err
-		}
-		previousStatus := fresh.Status.DeepCopy()
-		mutate(fresh)
-		if apiequality.Semantic.DeepEqual(previousStatus, &fresh.Status) {
-			yanet.Status = fresh.Status
-			yanet.ResourceVersion = fresh.ResourceVersion
-			return nil
-		}
-		if err := r.checkGlobalStop(); err != nil {
-			return err
-		}
-		if err := r.Status().Update(ctx, fresh); err != nil {
-			return err
-		}
-		yanet.Status = fresh.Status
-		yanet.ResourceVersion = fresh.ResourceVersion
+	base := yanet.DeepCopy()
+	mutate(yanet)
+	if apiequality.Semantic.DeepEqual(base.Status, yanet.Status) {
 		return nil
-	})
+	}
+	if err := r.checkGlobalStop(); err != nil {
+		return err
+	}
+	return r.Status().Patch(ctx, yanet, client.MergeFrom(base))
 }
 
 // reconcileYanet prepares the installation, resolves a complete plan before
@@ -597,13 +573,14 @@ func (r *YanetReconciler) finishInstallation(ctx context.Context, yanet *yanetv1
 		// Preserve the last observation when the API could not be read.
 		pods, version = yanet.Status.Pods, yanet.Status.Version
 	}
-	setCertificateConditions(yanet, plan.cfg.Certificates != nil, state.certificatesIssued, state.credentialsDelivered)
+	observe := func(current *yanetv1alpha1.Yanet) {
+		setCertificateConditions(current, plan.cfg.Certificates != nil, state.certificatesIssued, state.credentialsDelivered)
+		setInstallationObservations(current, nodesStatus, serviceNames, pods, version)
+	}
 	reportFailure := func(err error) (ctrl.Result, error) {
-		setInstallationObservations(yanet, nodesStatus, serviceNames, pods, version)
-		setConditionsDegraded(yanet, "ReconcileFailed", err.Error())
-		desiredStatus := yanet.Status
-		statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
-			fresh.Status = desiredStatus
+		statusErr := r.updateStatus(ctx, yanet, func(current *yanetv1alpha1.Yanet) {
+			observe(current)
+			setConditionsDegraded(current, "ReconcileFailed", err.Error())
 		})
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(err, statusErr)
 	}
@@ -642,24 +619,21 @@ func (r *YanetReconciler) finishInstallation(ctx context.Context, yanet *yanetv1
 		return reportFailure(err)
 	}
 
-	// 9. Status -------------------------------------------------
-	setInstallationObservations(yanet, nodesStatus, serviceNames, pods, version)
-	yanet.Status.Conditions = computeConditions(yanet, state.missingOperators)
-	if len(pruned.RetainedConfigMaps) > 0 {
-		sort.Strings(pruned.RetainedConfigMaps)
-		setConditionsDegraded(yanet, "OrphansRetained", fmt.Sprintf("ConfigMaps retained with autoSync=false: %v", pruned.RetainedConfigMaps))
-	}
-	if len(pruned.RetainedCertificates) > 0 {
-		setConditionsDegraded(yanet, "OrphansRetained", fmt.Sprintf("Certificates retained with autoSync=false: %v", pruned.RetainedCertificates))
-	}
+	if err := r.updateStatus(ctx, yanet, func(yanet *yanetv1alpha1.Yanet) {
+		observe(yanet)
+		yanet.Status.Conditions = computeConditions(yanet, state.missingOperators)
+		if len(pruned.RetainedConfigMaps) > 0 {
+			sort.Strings(pruned.RetainedConfigMaps)
+			setConditionsDegraded(yanet, "OrphansRetained", fmt.Sprintf("ConfigMaps retained with autoSync=false: %v", pruned.RetainedConfigMaps))
+		}
+		if len(pruned.RetainedCertificates) > 0 {
+			setConditionsDegraded(yanet, "OrphansRetained", fmt.Sprintf("Certificates retained with autoSync=false: %v", pruned.RetainedCertificates))
+		}
 
-	// metrics: deployments out-of-sync counter
-	outOfSyncCount := len(yanet.Status.Sync.OutOfSync) + len(yanet.Status.Sync.Error)
-	yanetDeploymentsOutOfSync.WithLabelValues(yanet.Name, yanet.Namespace).Set(float64(outOfSyncCount))
+		// metrics: deployments out-of-sync counter
+		outOfSyncCount := len(yanet.Status.Sync.OutOfSync) + len(yanet.Status.Sync.Error)
+		yanetDeploymentsOutOfSync.WithLabelValues(yanet.Name, yanet.Namespace).Set(float64(outOfSyncCount))
 
-	desiredStatus := yanet.Status
-	if err := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
-		fresh.Status = desiredStatus
 	}); err != nil {
 		logger.Error(err, "status update failed")
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil

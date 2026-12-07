@@ -253,7 +253,6 @@ func TestReconcileReview_StopObservedDuringWrites(t *testing.T) {
 				snapshot.Set(palette)
 			}
 			writes := 0
-			yanetGets := 0
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					writes++
@@ -277,22 +276,16 @@ func TestReconcileReview_StopObservedDuringWrites(t *testing.T) {
 					stop()
 					return err
 				},
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					err := c.Get(ctx, key, obj, opts...)
-					if _, ok := obj.(*yanetv1alpha1.Yanet); ok && phase == "status" {
-						yanetGets++
-						// The initial read is followed by the normal stop check; the
-						// status read must also be followed by a fresh stop check.
-						if current := obj.(*yanetv1alpha1.Yanet); yanetGets > 1 {
-							current.Status.Conditions = nil
-							stop()
-						}
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok && phase == "status" {
+						stop()
+						return errors.New("pod observation failed")
 					}
-					return err
+					return c.List(ctx, list, opts...)
 				},
-				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 					writes++
-					return c.SubResource(sub).Update(ctx, obj, opts...)
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 				},
 			})
 			if _, err := reviewReconcile(testContext, r, yanet); err != nil {
@@ -362,15 +355,47 @@ func TestReconcileReview_NoOpDoesNotWrite(t *testing.T) {
 					t.Errorf("no-op issued Update for %T %s", obj, obj.GetName())
 					return c.Update(ctx, obj, opts...)
 				},
-				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-					t.Errorf("no-op issued %s Update for %T", sub, obj)
-					return c.SubResource(sub).Update(ctx, obj, opts...)
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					t.Errorf("no-op issued %s Patch for %T", sub, obj)
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 				},
 			})
 			if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestReconcileRemovesReleasedNodeFromStatus(t *testing.T) {
+	yanet, kept := reviewYanet(), reviewNode()
+	released := kept.DeepCopy()
+	released.Name = "released-node"
+	r, _ := makeReconcilerEnv(t, yanet, kept, released)
+	setConfig(t, r.Client, minimalConfig())
+	if _, err := reviewReconcile(t.Context(), r, yanet); err != nil {
+		t.Fatal(err)
+	}
+	key := client.ObjectKeyFromObject(yanet)
+	got := &yanetv1alpha1.Yanet{}
+	if err := r.Get(t.Context(), key, got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Status.NodesStatus) != 2 {
+		t.Fatalf("expected both nodes in initial status: %v", got.Status.NodesStatus)
+	}
+	if err := r.Delete(t.Context(), released); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reviewReconcile(t.Context(), r, yanet); err != nil {
+		t.Fatal(err)
+	}
+	got = &yanetv1alpha1.Yanet{}
+	if err := r.Get(t.Context(), key, got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Status.NodesStatus[kept.Name]; !ok || len(got.Status.NodesStatus) != 1 {
+		t.Fatalf("expected only %s in stored status: %v", kept.Name, got.Status.NodesStatus)
 	}
 }
 
