@@ -134,7 +134,8 @@ func TestOperatorPlacementServiceCutoverWaitsForScopeDrain(t *testing.T) {
 				if other.Spec.Selector[manifests.LabelComponent] == before.Spec.Selector[manifests.LabelComponent] {
 					t.Fatal("a drained box in the same namespace must not be blocked")
 				}
-				if !reflect.DeepEqual(snapshot.Config.Components.Dataplane.Sidecars, config.Spec.Components.Dataplane.Sidecars) {
+				palette, _ := snapshot.Get()
+				if !reflect.DeepEqual(palette.Components.Dataplane.Sidecars, config.Spec.Components.Dataplane.Sidecars) {
 					t.Fatal("Service gate blocked publication of the new config snapshot")
 				}
 				if _, err := reviewReconcile(testContext, r, yanet); err == nil {

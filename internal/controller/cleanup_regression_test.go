@@ -135,14 +135,16 @@ func TestReconcileThrottledNodeEventuallyUpdates(t *testing.T) {
 		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release", AutoSync: &enabled},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}}
-	r, snapshot := makeReconcilerEnv(t, yanet, node)
-	snapshot.Config = minimalConfig()
-	snapshot.Config.UpdateWindow = 3600
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	palette := minimalConfig()
+	palette.UpdateWindow = 3600
+	setConfig(t, r.Client, palette)
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(yanet)}
 	if _, err := r.Reconcile(testContext, request); err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Config.Components.Dataplane.Image.Tag = "v2"
+	palette.Components.Dataplane.Image.Tag = "v2"
+	setConfig(t, r.Client, palette)
 	// Set the protected throttle timestamp as in the existing throttle tests;
 	// no wall-clock waiting or production clock change is necessary.
 	r.lock.Lock()

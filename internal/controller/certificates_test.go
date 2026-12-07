@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	api "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/helpers"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
@@ -34,18 +35,19 @@ func certificateEnvironment(t *testing.T) (*YanetReconciler, *api.Yanet, *corev1
 	if err := cl.Create(context.Background(), &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName, UID: "config-uid", Generation: 1}, Spec: *cfg.DeepCopy()}); err != nil {
 		t.Fatal(err)
 	}
-	return &YanetReconciler{Client: cl, Scheme: scheme, GlobalConfig: &api.MutexYanetConfigSpec{Config: cfg}, ManageCertificates: true}, yanet, node
+	store := &configsnapshot.Store{}
+	store.Set(cfg)
+	return &YanetReconciler{Client: cl, Scheme: scheme, GlobalConfig: store, ManageCertificates: true}, yanet, node
 }
 
-// Publish a real configuration change at the API boundary as well as updating
-// the controller's already-refreshed snapshot. Fake clients do not bump generation.
-func publishCertificateConfig(t *testing.T, r *YanetReconciler) {
+// Publish a configuration change at the API boundary. Fake clients do not bump generation.
+func publishCertificateConfig(t *testing.T, r *YanetReconciler, spec api.YanetConfigSpec) {
 	t.Helper()
 	cfg := &api.YanetConfig{}
 	if err := r.Get(context.Background(), client.ObjectKey{Name: api.YanetConfigName}, cfg); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Spec = *r.GlobalConfig.Config.DeepCopy()
+	cfg.Spec = spec
 	cfg.Generation++
 	if err := r.Update(context.Background(), cfg); err != nil {
 		t.Fatal(err)
@@ -192,7 +194,9 @@ func TestManagedCertificatesReportOnlyStopAndOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "stop":
-				r.GlobalConfig.Config.Stop = true
+				cfg, _ := r.GlobalConfig.Get()
+				cfg.Stop = true
+				publishCertificateConfig(t, r, cfg)
 			case "feature-disabled":
 				r.ManageCertificates = false
 			}

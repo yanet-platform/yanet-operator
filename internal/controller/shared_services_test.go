@@ -25,6 +25,7 @@ import (
 	"time"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -240,7 +241,7 @@ func TestYanetConfigReconcileStopPreservesSharedServices(t *testing.T) {
 	}
 	scheme := newSchemeForTest(t)
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, existing, installation).Build()
-	snapshot := &yanetv1alpha1.MutexYanetConfigSpec{}
+	snapshot := &configsnapshot.Store{}
 	r := &YanetConfigReconciler{Client: cl, Scheme: scheme, GlobalConfig: snapshot}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKey{Name: config.Name}}); err != nil {
@@ -256,7 +257,7 @@ func TestYanetConfigReconcileStopPreservesSharedServices(t *testing.T) {
 	if len(generated.Items) != 1 {
 		t.Fatalf("global stop must not create Services, got %d", len(generated.Items))
 	}
-	if !snapshot.Config.Stop {
+	if !snapshot.Stopped() {
 		t.Fatal("global stop config was not published to the snapshot")
 	}
 }
@@ -271,8 +272,8 @@ func TestReconcileNoNodesReportsFallbackSharedService(t *testing.T) {
 			BoxType: "release", NodeSelector: map[string]string{"missing": "node"}, AutoSync: &autoSync,
 		},
 	}
-	r, snapshot := makeReconcilerEnv(t, yanet)
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig())
 
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
 		t.Fatalf("reconcileYanet: %v", err)

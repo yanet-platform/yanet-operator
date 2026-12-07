@@ -48,8 +48,8 @@ func TestReconcile_EmptyNodeSelector_NoDeployments(t *testing.T) {
 		},
 	}
 	// No nodes match the selector
-	r, snap := makeReconcilerEnv(t, yanet)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig())
 
 	// Install finalizer
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
@@ -158,8 +158,8 @@ func TestReconcile_BoxTypeNotFound_Requeues(t *testing.T) {
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig() // has "release" boxType, not "non-existent"
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 
 	// Install finalizer
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
@@ -215,10 +215,10 @@ func TestReconcile_StopEnabled_SkipsReconcile(t *testing.T) {
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
+	r, _ := makeReconcilerEnv(t, yanet, node)
 	cfg := minimalConfig()
 	cfg.Stop = true
-	snap.Config = cfg
+	setConfig(t, r.Client, cfg)
 
 	result, err := r.reconcileYanet(context.Background(), yanet)
 	if err != nil {
@@ -261,9 +261,10 @@ func TestReconcile_StopEnabled_FreezesDeletion(t *testing.T) {
 		Namespace: "yanet",
 		Labels:    map[string]string{manifests.LabelYanet: "y"},
 	}}
-	r, snap := makeReconcilerEnv(t, yanet, deployment)
-	snap.Config = minimalConfig()
-	snap.Config.Stop = true
+	r, _ := makeReconcilerEnv(t, yanet, deployment)
+	palette := minimalConfig()
+	palette.Stop = true
+	setConfig(t, r.Client, palette)
 
 	if result, err := r.reconcileYanet(context.Background(), yanet); err != nil || result != (ctrl.Result{}) {
 		t.Fatalf("stopped deletion reconcile = %+v, %v", result, err)
@@ -302,10 +303,11 @@ func TestUpdateWindow_SameNode_NoThrottle(t *testing.T) {
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
+	r, _ := makeReconcilerEnv(t, yanet, node)
 	cfg := minimalConfig()
 	cfg.UpdateWindow = 3600 // 1 hour
-	snap.Config = cfg
+	palette := cfg
+	setConfig(t, r.Client, palette)
 
 	// Install finalizer first
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(yanet)}
@@ -334,7 +336,8 @@ func TestUpdateWindow_SameNode_NoThrottle(t *testing.T) {
 	r.lastUpdateTS = time.Now().Add(-5 * time.Minute)
 	r.lastUpdateHost = "node-1"
 	// Real drift is necessary: a no-op returns before the throttle check.
-	snap.Config.Components.Dataplane.Image.Tag = "v2"
+	palette.Components.Dataplane.Image.Tag = "v2"
+	setConfig(t, r.Client, palette)
 
 	// Second reconcile - should NOT be throttled because it's the same node
 	result, err := r.Reconcile(context.Background(), request)
@@ -381,10 +384,10 @@ func TestUpdateWindow_DifferentNode_Throttled(t *testing.T) {
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
+	r, _ := makeReconcilerEnv(t, yanet, node)
 	cfg := minimalConfig()
 	cfg.UpdateWindow = 3600 // 1 hour
-	snap.Config = cfg
+	setConfig(t, r.Client, cfg)
 
 	// Install finalizer
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
@@ -457,10 +460,10 @@ func TestUpdateWindow_Expired_NoThrottle(t *testing.T) {
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
+	r, _ := makeReconcilerEnv(t, yanet, node)
 	cfg := minimalConfig()
 	cfg.UpdateWindow = 300 // 5 minutes
-	snap.Config = cfg
+	setConfig(t, r.Client, cfg)
 
 	// Simulate an old update on node-1 (more than updateWindow ago)
 	r.lastUpdateTS = time.Now().Add(-10 * time.Minute)

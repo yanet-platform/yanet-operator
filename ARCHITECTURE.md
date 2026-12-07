@@ -49,16 +49,16 @@ these fields. The default image pull policy is `IfNotPresent`.
 - `YanetReconciler` manages installation Deployments, inline ConfigMaps and status.
 - `YanetConfigReconciler` publishes the palette snapshot and owns shared Services.
 
-They share one mutex-protected `MutexYanetConfigSpec`. Readers use deep copies;
-config refresh serializes the API read with snapshot publication. The config
-watch mapper refreshes before enqueueing installations, so they do not render
-from an old palette after a change. A failed refresh clears the snapshot under
-the publication lock.
+They share one `configsnapshot.Store`. Both reconcilers refresh the singleton
+before acting; installation rendering uses an independent copy of the latest
+published spec. API reads do not hold the publication lock. An older read cannot
+overwrite a newer publication, and a failed refresh clears the snapshot under
+the same ordering rule. An existing singleton is loaded even with no box types.
 
 | Watch | Mapping |
 | --- | --- |
 | `Yanet` | Installation reconcile; also enqueue the config singleton |
-| `YanetConfig` | Refresh snapshot, then enqueue all installations |
+| `YanetConfig` | Enqueue all installations |
 | `Node` | Installations whose `nodeSelector` matches |
 | `Pod` | Owning installation from the managed label, including label-removal updates |
 | Owned Deployments/ConfigMaps | Installation owner |
@@ -100,8 +100,8 @@ requests foreground Deployment deletion and waits for its completion before
 releasing the node claim. Label drift does not hide owned resources from cleanup.
 
 `YanetConfig.spec.stop: true` freezes writes, including status, finalizers and
-deletion. It does not stop running Pods. Startup reads the persisted singleton
-before writes when the snapshot has not yet loaded, preserving this stop contract.
+deletion. It does not stop running Pods. Reconcile refreshes the singleton before
+writes and checks the shared stop flag again at write boundaries.
 
 ### Enablement and drift
 

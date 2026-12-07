@@ -18,10 +18,8 @@ package controller
 
 import (
 	"context"
-	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -31,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 )
 
 // YanetConfigReconciler watches v1alpha1.YanetConfig and keeps an
@@ -39,7 +38,7 @@ type YanetConfigReconciler struct {
 	client.Client
 	APIReader    client.Reader
 	Scheme       *runtime.Scheme
-	GlobalConfig *yanetv1alpha1.MutexYanetConfigSpec
+	GlobalConfig *configsnapshot.Store
 }
 
 //+kubebuilder:rbac:groups=yanet.yanet-platform.io,resources=yanetconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -53,7 +52,7 @@ type YanetConfigReconciler struct {
 func (r *YanetConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("yanetconfig", req.NamespacedName)
 
-	cfg, err := refreshYanetConfigSnapshot(ctx, r.Client, r.GlobalConfig)
+	cfg, err := r.GlobalConfig.Refresh(ctx, r.Client)
 	if err != nil {
 		logger.Error(err, "failed to refresh YanetConfig snapshot")
 		return ctrl.Result{}, err
@@ -77,34 +76,6 @@ func (r *YanetConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
-}
-
-func refreshYanetConfigSnapshot(
-	ctx context.Context,
-	c client.Client,
-	snapshot *yanetv1alpha1.MutexYanetConfigSpec,
-) (*yanetv1alpha1.YanetConfig, error) {
-	if snapshot == nil {
-		return nil, fmt.Errorf("GlobalConfig is nil")
-	}
-	// Both the config reconciler and the Yanet watch mapper refresh this
-	// snapshot. Serialize the read as well as publication so an older in-flight
-	// read cannot overwrite a newer config (including the global stop flag).
-	snapshot.Lock.Lock()
-	defer snapshot.Lock.Unlock()
-	cfg := &yanetv1alpha1.YanetConfig{}
-	err := c.Get(ctx, client.ObjectKey{Name: yanetv1alpha1.YanetConfigName}, cfg)
-	if err != nil && !apierrors.IsNotFound(err) {
-		snapshot.Config = yanetv1alpha1.YanetConfigSpec{}
-		return nil, err
-	}
-
-	if apierrors.IsNotFound(err) {
-		snapshot.Config = yanetv1alpha1.YanetConfigSpec{}
-		return nil, nil
-	}
-	snapshot.Config = *cfg.Spec.DeepCopy()
-	return cfg, nil
 }
 
 // SetupWithManager wires the controller to watch v1alpha1.YanetConfig.

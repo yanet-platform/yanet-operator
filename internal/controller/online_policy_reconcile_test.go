@@ -27,7 +27,6 @@ import (
 
 func TestOnlinePolicyWriterWaitsForOwnedProjection(t *testing.T) {
 	r, y, node := certificateEnvironment(t)
-	publishCertificateConfig(t, r)
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Namespace: y.Namespace, Name: manifests.PolicyConfigMapName(string(y.UID), string(node.UID)),
 	}}
@@ -50,15 +49,14 @@ func TestOnlinePolicyWriterWaitsForOwnedProjection(t *testing.T) {
 
 func TestOnlinePolicyDisabledDrainPreservesConsumerTemplate(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	cfg := &r.GlobalConfig.Config
-	publishCertificateConfig(t, r)
+	cfg, _ := r.GlobalConfig.Get()
 	convergeOnlinePolicy(t, r, y)
 	before := certificateWorkload(t, r, "controlplane")
 	if len(manifests.OnlinePolicyTargets(before)) != 1 {
 		t.Fatal("expected the running gateway to have a managed policy mount")
 	}
 	cfg.Certificates = nil
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	y.Spec.Enabled = helpers.PtrFalse()
 	y.Generation++
 	if err := r.Update(t.Context(), y); err != nil {
@@ -99,7 +97,6 @@ func TestOnlinePolicyUnavailableSSHDoesNotBlockNodeRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	sshTrust := createReviewSSHTrust(t, r, y)
-	publishCertificateConfig(t, r)
 	convergeOnlinePolicy(t, r, y)
 	gw := certificateWorkload(t, r, "controlplane")
 	if err := r.Delete(t.Context(), sshTrust); err != nil {
@@ -134,20 +131,23 @@ func createReviewSSHTrust(t *testing.T, r *YanetReconciler, y *api.Yanet) *corev
 	if err := r.Create(t.Context(), cm); err != nil {
 		t.Fatal(err)
 	}
-	r.GlobalConfig.Config.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{
+	cfg, _ := r.GlobalConfig.Get()
+	cfg.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{
 		LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}, Key: "ssh-ca.pub",
 	}
+	publishCertificateConfig(t, r, cfg)
+	r.GlobalConfig.Set(cfg)
 	return cm
 }
 
 func TestOnlinePolicyDeliveryNameReservedForSidecars(t *testing.T) {
 	r, _, _ := certificateEnvironment(t)
-	cfg := &r.GlobalConfig.Config
+	cfg, _ := r.GlobalConfig.Get()
 	cfg.Patches = nil
 	cfg.Components.Dataplane.Sidecars = []api.SidecarSpec{{Name: "policy-delivery", Image: api.ImageRef{Name: "demo", Tag: "v1"}}}
 	cfg.BoxTypes[0].Components.Dataplane.Sidecars = map[string]api.BoxDataplaneSidecar{"policy-delivery": {}}
 	validator := &api.YanetConfigCustomValidator{}
-	_, err := validator.ValidateCreate(t.Context(), &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: *cfg})
+	_, err := validator.ValidateCreate(t.Context(), &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: cfg})
 	if err == nil || !strings.Contains(err.Error(), "policy-delivery") || !strings.Contains(err.Error(), "reserved") {
 		t.Fatalf("expected reserved name rejection: %v", err)
 	}
@@ -155,13 +155,14 @@ func TestOnlinePolicyDeliveryNameReservedForSidecars(t *testing.T) {
 
 func TestOnlinePolicyCredentialMountCannotShadowPolicy(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	certs := r.GlobalConfig.Config.Certificates
+	cfg, _ := r.GlobalConfig.Get()
+	certs := cfg.Certificates
 	certs.Profiles = append(certs.Profiles, api.CertificateProfile{
 		Name: "client", Component: "controlplane", Container: "controlplane",
 		MountPath: "/var/lib/yanet2/gateway-policy/current", Usage: "client",
 	})
 	for i := 0; i < 2; i++ {
-		publishCertificateConfig(t, r)
+		publishCertificateConfig(t, r, cfg)
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)}); err == nil ||
 			!strings.Contains(err.Error(), "policy mount") {
 			t.Errorf("profile order %q did not consistently reject policy mount overlap: %v", certs.Profiles[0].Name, err)
@@ -172,7 +173,6 @@ func TestOnlinePolicyCredentialMountCannotShadowPolicy(t *testing.T) {
 
 func TestOnlinePolicyExclusivityUsesLiveNodeLabels(t *testing.T) {
 	r, y, node := certificateEnvironment(t)
-	publishCertificateConfig(t, r)
 	y.Spec.NodeSelector = map[string]string{"rack": "selected"}
 	y.Generation++
 	if err := r.Update(t.Context(), y); err != nil {
@@ -219,7 +219,7 @@ func TestOnlinePolicyExclusivityUsesLiveNodeLabels(t *testing.T) {
 
 func TestOnlinePolicyServerToggleKeepsExistingGatewaySpec(t *testing.T) {
 	r, y, node := certificateEnvironment(t)
-	cfg := &r.GlobalConfig.Config
+	cfg, _ := r.GlobalConfig.Get()
 	cfg.Components.Operators = []api.OperatorSpec{{Name: "peer", Containers: []api.OperatorContainer{
 		{Name: "peer", Image: api.ImageRef{Name: "peer", Tag: "v1"}},
 	}}}
@@ -230,7 +230,7 @@ func TestOnlinePolicyServerToggleKeepsExistingGatewaySpec(t *testing.T) {
 		api.CertificateProfile{Name: "peer-client", Component: "peer", Container: "peer",
 			MountPath: "/etc/yanet2/pki/peer-client", Usage: "client", GatewayPermissions: []string{"/example.v1.Service/Read"}},
 	)
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	convergeOnlinePolicy(t, r, y)
 	before := certificateWorkload(t, r, "controlplane")
 	writer := certificateWorkload(t, r, manifests.PolicyDeliveryComponent)
@@ -269,8 +269,7 @@ func TestOnlinePolicyPauseKeepsProjection(t *testing.T) {
 	for _, mode := range []string{"stop", "report-only", "disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			r, y, node := certificateEnvironment(t)
-			cfg := &r.GlobalConfig.Config
-			publishCertificateConfig(t, r)
+			cfg, _ := r.GlobalConfig.Get()
 			convergeOnlinePolicy(t, r, y)
 			projection, _ := readPolicyConfigMap(t, r, y, node)
 			writer := certificateWorkload(t, r, manifests.PolicyDeliveryComponent)
@@ -291,7 +290,7 @@ func TestOnlinePolicyPauseKeepsProjection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			publishCertificateConfig(t, r)
+			publishCertificateConfig(t, r, cfg)
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)})
 			if err != nil {
 				t.Fatal(err)
@@ -323,8 +322,7 @@ func TestOnlinePolicyProjectsExactSSHBinaryDataAndRemoval(t *testing.T) {
 	if err := r.Update(t.Context(), source); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &r.GlobalConfig.Config
-	publishCertificateConfig(t, r)
+	cfg, _ := r.GlobalConfig.Get()
 	convergeOnlinePolicy(t, r, y)
 	_, initial := readPolicyConfigMap(t, r, y, node)
 	if !bytes.Equal(initial.SSHTrust, expected) {
@@ -341,7 +339,7 @@ func TestOnlinePolicyProjectsExactSSHBinaryDataAndRemoval(t *testing.T) {
 		t.Fatal("rotated SSH trust was not projected byte-for-byte")
 	}
 	cfg.Certificates.SSHTrustBundle = nil
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	reconcileCertificates(t, r, y)
 	_, removed := readPolicyConfigMap(t, r, y, node)
 	if len(removed.SSHTrust) != 0 {

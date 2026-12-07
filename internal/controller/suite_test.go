@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	//+kubebuilder:scaffold:imports
 )
 
@@ -49,7 +50,7 @@ var k8sClient client.Client
 var testEnv *envtest.Environment
 var ctx context.Context
 var cancel context.CancelFunc
-var globalConfig *yanetv1alpha1.MutexYanetConfigSpec
+var globalConfig *configsnapshot.Store
 var managerDone chan error
 
 func TestControllers(t *testing.T) {
@@ -110,7 +111,7 @@ var _ = BeforeSuite(func() {
 	Expect(yanetv1alpha1.SetupYanetConfigWebhookWithManager(k8sManager)).To(Succeed())
 
 	// Wire the installation and palette controllers to the same snapshot.
-	globalConfig = &yanetv1alpha1.MutexYanetConfigSpec{}
+	globalConfig = &configsnapshot.Store{}
 	err = (&YanetReconciler{
 		Client:       k8sManager.GetClient(),
 		Scheme:       k8sManager.GetScheme(),

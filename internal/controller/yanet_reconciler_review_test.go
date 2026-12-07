@@ -84,8 +84,8 @@ func TestReconcileReview_PruneRequiresControllerOwnership(t *testing.T) {
 				}
 				objects = append(objects, &appsv1.Deployment{ObjectMeta: meta}, &corev1.ConfigMap{ObjectMeta: meta})
 			}
-			r, snapshot := makeReconcilerEnv(t, objects...)
-			snapshot.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, objects...)
+			setConfig(t, r.Client, minimalConfig())
 			if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 				t.Fatalf("reconcile: %v", err)
 			}
@@ -117,8 +117,8 @@ func TestReconcileReview_SelectorChangeKeepsIncumbentClaim(t *testing.T) {
 		Labels:          map[string]string{manifests.LabelYanet: incumbent.Name, manifests.LabelNode: "test-node"},
 		OwnerReferences: []metav1.OwnerReference{owner},
 	}}
-	r, snapshot := makeReconcilerEnv(t, current, incumbent, workload, reviewNode())
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, current, incumbent, workload, reviewNode())
+	setConfig(t, r.Client, minimalConfig())
 	result, err := reviewReconcile(testContext, r, current)
 	if err != nil || result.RequeueAfter == 0 {
 		t.Fatalf("expected a retry while incumbent workloads remain: %+v, %v", result, err)
@@ -141,8 +141,8 @@ func TestReconcileReview_EmptySelectorValueRequiresLabel(t *testing.T) {
 	other.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
 	current.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
 	other.Spec.NodeSelector = map[string]string{"missing-label": ""}
-	r, snapshot := makeReconcilerEnv(t, current, other, reviewNode())
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, current, other, reviewNode())
+	setConfig(t, r.Client, minimalConfig())
 	if result, err := reviewReconcile(testContext, r, current); err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("absent label must not match empty-valued selector: %+v, %v", result, err)
 	}
@@ -166,8 +166,8 @@ func TestReconcileReview_DeletionWaitsForForegroundCleanup(t *testing.T) {
 		OwnerReferences: []metav1.OwnerReference{yanetOwnerReferenceForTest()},
 		Finalizers:      []string{"example.com/wait-for-pods"},
 	}}
-	r, snapshot := makeReconcilerEnv(t, yanet, workload)
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, workload)
+	setConfig(t, r.Client, minimalConfig())
 	deletes := 0
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -212,8 +212,8 @@ func TestReconcileReview_FinalizerConflictIsRetried(t *testing.T) {
 	yanet := reviewYanet()
 	now := metav1.Now()
 	yanet.DeletionTimestamp = &now
-	r, snapshot := makeReconcilerEnv(t, yanet)
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig())
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			return apierrors.NewConflict(schema.GroupResource{Group: yanetv1alpha1.GroupVersion.Group, Resource: "yanets"}, obj.GetName(), errors.New("concurrent finalizer writer"))
@@ -231,15 +231,17 @@ func TestReconcileReview_StopObservedDuringWrites(t *testing.T) {
 			testContext := context.Background()
 			yanet := reviewYanet()
 			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-			snapshot.Config = minimalConfig()
+			palette := minimalConfig()
+			setConfig(t, r.Client, palette)
 			if phase != "create" {
 				if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if strings.HasPrefix(phase, "update") {
-				snapshot.Config.Components.Controlplane.Image.Tag = "v2"
-				snapshot.Config.Components.Dataplane.Image.Tag = "v2"
+				palette.Components.Controlplane.Image.Tag = "v2"
+				palette.Components.Dataplane.Image.Tag = "v2"
+				setConfig(t, r.Client, palette)
 			}
 			if phase == "delete" {
 				if err := r.Delete(testContext, yanet); err != nil {
@@ -247,9 +249,8 @@ func TestReconcileReview_StopObservedDuringWrites(t *testing.T) {
 				}
 			}
 			stop := func() {
-				snapshot.Lock.Lock()
-				snapshot.Config.Stop = true
-				snapshot.Lock.Unlock()
+				palette.Stop = true
+				snapshot.Set(palette)
 			}
 			writes := 0
 			yanetGets := 0
@@ -311,9 +312,10 @@ func TestReconcileReview_StopObservedDuringWrites(t *testing.T) {
 func TestReconcileReview_ThrottledDeploymentKeepsInlineConfig(t *testing.T) {
 	testContext := context.Background()
 	yanet := reviewYanet()
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Components.Dataplane.Config = &yanetv1alpha1.ConfigSource{Inline: "old content"}
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+	palette := minimalConfig()
+	palette.Components.Dataplane.Config = &yanetv1alpha1.ConfigSource{Inline: "old content"}
+	setConfig(t, r.Client, palette)
 	if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 		t.Fatal(err)
 	}
@@ -322,8 +324,9 @@ func TestReconcileReview_ThrottledDeploymentKeepsInlineConfig(t *testing.T) {
 		t.Fatalf("initial inline config: %v, %d ConfigMaps", err, len(cms.Items))
 	}
 	oldKey := client.ObjectKeyFromObject(&cms.Items[0])
-	snapshot.Config.Components.Dataplane.Config.Inline = "new content"
-	snapshot.Config.UpdateWindow = 3600
+	palette.Components.Dataplane.Config.Inline = "new content"
+	palette.UpdateWindow = 3600
+	setConfig(t, r.Client, palette)
 	r.lock.Lock()
 	r.lastUpdateTS, r.lastUpdateHost = time.Now(), "another-node"
 	r.lock.Unlock()
@@ -349,8 +352,8 @@ func TestReconcileReview_NoOpDoesNotWrite(t *testing.T) {
 			if withNode {
 				objects = append(objects, reviewNode())
 			}
-			r, snapshot := makeReconcilerEnv(t, objects...)
-			snapshot.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, objects...)
+			setConfig(t, r.Client, minimalConfig())
 			if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 				t.Fatal(err)
 			}
@@ -374,8 +377,8 @@ func TestReconcileReview_NoOpDoesNotWrite(t *testing.T) {
 func TestReconcileReview_PodListFailureRetries(t *testing.T) {
 	testContext := context.Background()
 	yanet := reviewYanet()
-	r, snapshot := makeReconcilerEnv(t, yanet)
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig())
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if _, ok := list.(*corev1.PodList); ok {
@@ -393,9 +396,10 @@ func TestReconcileReview_PodListFailureRetries(t *testing.T) {
 func TestReconcileReview_InlineConfigRefusesUnownedConfigMap(t *testing.T) {
 	testContext := context.Background()
 	yanet := reviewYanet()
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Components.Dataplane.Config = &yanetv1alpha1.ConfigSource{Inline: "desired content"}
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+	palette := minimalConfig()
+	palette.Components.Dataplane.Config = &yanetv1alpha1.ConfigSource{Inline: "desired content"}
+	setConfig(t, r.Client, palette)
 	if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 		t.Fatal(err)
 	}
@@ -455,8 +459,8 @@ func TestReconcileReview_RunningPodKeepsInlineConfig(t *testing.T) {
 					}},
 				}}}}
 			}
-			r, snapshot := makeReconcilerEnv(t, yanet, cm, pod)
-			snapshot.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, yanet, cm, pod)
+			setConfig(t, r.Client, minimalConfig())
 			if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 				t.Fatal(err)
 			}
@@ -479,12 +483,13 @@ func TestReconcileReview_RunningPodKeepsInlineConfig(t *testing.T) {
 func TestReconcileReview_RenderingDoesNotMutateSnapshot(t *testing.T) {
 	yanet := reviewYanet()
 	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-	snapshot.Config = sidecarConfig()
-	before := snapshot.Config.DeepCopy()
+	palette := sidecarConfig()
+	setConfig(t, r.Client, palette)
+	before := palette.DeepCopy()
 	if _, err := reviewReconcile(context.Background(), r, yanet); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(before, &snapshot.Config) {
+	if after, _ := snapshot.Get(); !reflect.DeepEqual(before, &after) {
 		t.Fatal("rendering or applying workloads mutated the shared snapshot")
 	}
 }
@@ -497,8 +502,8 @@ func TestReconcileReview_PruneRejectsConcurrentOwnershipChange(t *testing.T) {
 		Labels:          map[string]string{manifests.LabelYanet: yanet.Name},
 		OwnerReferences: []metav1.OwnerReference{yanetOwnerReferenceForTest()},
 	}}
-	r, snapshot := makeReconcilerEnv(t, yanet, deployment)
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, deployment)
+	setConfig(t, r.Client, minimalConfig())
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			fresh := &appsv1.Deployment{}
@@ -523,9 +528,10 @@ func TestReconcileReview_PruneRejectsConcurrentOwnershipChange(t *testing.T) {
 func TestReconcileReview_InlineConfigWaitsForObservedRollout(t *testing.T) {
 	testContext := context.Background()
 	yanet := reviewYanet()
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Components.Dataplane.Config = &yanetv1alpha1.ConfigSource{Inline: "old config"}
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+	palette := minimalConfig()
+	palette.Components.Dataplane.Config = &yanetv1alpha1.ConfigSource{Inline: "old config"}
+	setConfig(t, r.Client, palette)
 	if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +572,8 @@ func TestReconcileReview_InlineConfigWaitsForObservedRollout(t *testing.T) {
 			return c.Update(ctx, object, opts...)
 		},
 	})
-	snapshot.Config.Components.Dataplane.Config.Inline = "new config"
+	palette.Components.Dataplane.Config.Inline = "new config"
+	setConfig(t, r.Client, palette)
 	if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 		t.Fatal(err)
 	}

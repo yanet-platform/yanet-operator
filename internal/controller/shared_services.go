@@ -277,12 +277,7 @@ func blockedSharedServicePlacementScopes(
 // A newer snapshot can publish stop while an API read or retry is in flight.
 // Recheck before writes without holding the snapshot mutex across API calls.
 func (r *YanetConfigReconciler) sharedServicesStopped() bool {
-	if r.GlobalConfig == nil {
-		return false
-	}
-	r.GlobalConfig.Lock.Lock()
-	defer r.GlobalConfig.Lock.Unlock()
-	return r.GlobalConfig.Config.Stop
+	return r.GlobalConfig.Stopped()
 }
 
 func (r *YanetConfigReconciler) applySharedService(

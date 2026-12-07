@@ -24,39 +24,36 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func TestMapConfigToYanetsRefreshesSnapshotBeforeEnqueue(t *testing.T) {
+func TestInstallationReconcileRefreshesPaletteAfterConfigChange(t *testing.T) {
 	cfg := &yanetv1alpha1.YanetConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: yanetv1alpha1.YanetConfigName},
 		Spec:       minimalConfig(),
 	}
 	cfg.Spec.UpdateWindow = 17
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-	}
-	r, snapshot := makeReconcilerEnv(t, cfg, yanet)
-	snapshot.Config.UpdateWindow = 3
+	yanet := reviewYanet()
+	r, snapshot := makeReconcilerEnv(t, cfg, yanet, reviewNode())
+	stale := minimalConfig()
+	stale.BoxTypes[0].Name = "stale"
+	snapshot.Set(stale)
 
 	requests := r.mapConfigToYanets(context.Background(), cfg)
 
 	if len(requests) != 1 || requests[0].Name != yanet.Name || requests[0].Namespace != yanet.Namespace {
 		t.Fatalf("unexpected requests: %+v", requests)
 	}
-	if snapshot.Config.UpdateWindow != cfg.Spec.UpdateWindow {
-		t.Fatalf("snapshot was not refreshed before enqueue: got %d want %d",
-			snapshot.Config.UpdateWindow, cfg.Spec.UpdateWindow)
+	if result, err := r.Reconcile(t.Context(), requests[0]); err != nil || result.RequeueAfter != 0 {
+		t.Fatalf("installation should reconcile with the new box type: %+v, %v", result, err)
 	}
 }
 
-func TestMapConfigToYanetsClearsSnapshotAfterDelete(t *testing.T) {
+func TestInstallationReconcileClearsSnapshotAfterConfigDelete(t *testing.T) {
 	cfg := &yanetv1alpha1.YanetConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: yanetv1alpha1.YanetConfigName},
 		Spec:       minimalConfig(),
 	}
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-	}
+	yanet := reviewYanet()
 	r, snapshot := makeReconcilerEnv(t, cfg, yanet)
-	snapshot.Config = minimalConfig()
+	snapshot.Set(minimalConfig())
 	if err := r.Client.Delete(context.Background(), cfg); err != nil {
 		t.Fatalf("delete config: %v", err)
 	}
@@ -66,7 +63,10 @@ func TestMapConfigToYanetsClearsSnapshotAfterDelete(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("config deletion must enqueue Yanet resources, got %+v", requests)
 	}
-	if len(snapshot.Config.BoxTypes) != 0 {
-		t.Fatalf("snapshot was not cleared after config deletion: %+v", snapshot.Config.BoxTypes)
+	if result, err := r.Reconcile(t.Context(), requests[0]); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("installation should wait for a new config: %+v, %v", result, err)
+	}
+	if spec, loaded := snapshot.Get(); loaded || len(spec.BoxTypes) != 0 {
+		t.Fatalf("snapshot was not cleared after config deletion: %+v", spec.BoxTypes)
 	}
 }

@@ -70,8 +70,8 @@ func TestReconcile_FirstReconcile_AddsFinalizer(t *testing.T) {
 		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release", AutoSync: &autoSync},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(yanet)}
 	result, reconcileErr := r.Reconcile(testContext, request)
@@ -652,8 +652,8 @@ func TestReconcile_AutoSyncOn_PrunesOrphanDeployment(t *testing.T) {
 		},
 	}
 	orphan.OwnerReferences = []metav1.OwnerReference{yanetOwnerReferenceForTest()}
-	r, snap := makeReconcilerEnv(t, yanet, node, orphan)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node, orphan)
+	setConfig(t, r.Client, minimalConfig())
 
 	reconcileTwice(t, r, yanet)
 
@@ -682,7 +682,7 @@ func TestReconcile_RemovesSidecarDespiteStaleOverride(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 		Name: "node-1", Labels: map[string]string{"role": "yanet"},
 	}}
-	r, snapshot := makeReconcilerEnv(t, yanet, node)
+	r, _ := makeReconcilerEnv(t, yanet, node)
 	config := minimalConfig()
 	config.Components.Dataplane.Sidecars = []yanetv1alpha1.SidecarSpec{
 		{Name: "bird",
@@ -692,7 +692,7 @@ func TestReconcile_RemovesSidecarDespiteStaleOverride(t *testing.T) {
 	config.BoxTypes[0].Components.Dataplane.Sidecars = map[string]yanetv1alpha1.BoxDataplaneSidecar{
 		"bird": {},
 	}
-	snapshot.Config = config
+	setConfig(t, r.Client, config)
 	reconcileTwice(t, r, yanet)
 
 	getDataplane := func() *appsv1.Deployment {
@@ -721,7 +721,7 @@ func TestReconcile_RemovesSidecarDespiteStaleOverride(t *testing.T) {
 		t.Fatal("initial dataplane Deployment is missing BIRD sidecar")
 	}
 
-	snapshot.Config = minimalConfig()
+	setConfig(t, r.Client, minimalConfig())
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
 		t.Fatalf("reconcile sidecar removal: %v", err)
 	}

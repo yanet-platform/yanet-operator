@@ -37,10 +37,11 @@ func TestDeploymentClaimWithDuplicateHostnames(t *testing.T) {
 			left.Spec.NodeSelector = map[string]string{"pool": "left"}
 			right.Spec.NodeSelector = map[string]string{"pool": "right"}
 			a.Labels["pool"], b.Labels["pool"] = "left", "right"
-			r, snapshot := makeReconcilerEnv(t, left, right, a, b)
-			snapshot.Config = minimalConfig()
-			snapshot.Config.Patches = []api.NamedPatch{{Name: "hostname", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node-a"}}}}}`)}}}
-			snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"hostname"}
+			r, _ := makeReconcilerEnv(t, left, right, a, b)
+			palette := minimalConfig()
+			palette.Patches = []api.NamedPatch{{Name: "hostname", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"template":{"spec":{"nodeSelector":{"kubernetes.io/hostname":"node-a"}}}}}`)}}}
+			palette.BoxTypes[0].Components.Dataplane.Patches = []string{"hostname"}
+			setConfig(t, r.Client, palette)
 			if _, err := reviewReconcile(testContext, r, left); err != nil {
 				t.Fatal(err)
 			}
@@ -88,11 +89,12 @@ func TestDeploymentClaimWithDuplicateHostnames(t *testing.T) {
 
 func TestCertificateRoleFailureDoesNotStopOtherIssuance(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	cfg := r.GlobalConfig.Config.Certificates
+	palette, _ := r.GlobalConfig.Get()
+	cfg := palette.Certificates
 	second := cfg.Profiles[0]
 	second.Name, second.MountPath = "client", "/etc/yanet2/pki/client"
 	cfg.Profiles = append(cfg.Profiles, second)
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, palette)
 	failure := errors.New("issuer temporarily unavailable for first role")
 	failed := false
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -131,8 +133,9 @@ func TestMissingBoxExplicitDrain(t *testing.T) {
 	if err := r.Create(t.Context(), foreign); err != nil {
 		t.Fatal(err)
 	}
-	r.GlobalConfig.Config.BoxTypes[0].Name = "replacement"
-	publishCertificateConfig(t, r)
+	palette, _ := r.GlobalConfig.Get()
+	palette.BoxTypes[0].Name = "replacement"
+	publishCertificateConfig(t, r, palette)
 	if err := r.Get(t.Context(), client.ObjectKeyFromObject(y), y); err != nil {
 		t.Fatal(err)
 	}
@@ -173,11 +176,11 @@ func TestMissingBoxExplicitDrain(t *testing.T) {
 
 func TestDeploymentNameCollisionAbortsAllNodeApply(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	cfg := &r.GlobalConfig.Config
+	cfg, _ := r.GlobalConfig.Get()
 	listeners := []api.OperatorListener{}
 	cfg.Components.Operators = append(cfg.Components.Operators, api.OperatorSpec{Name: "controlplane-numa0", Listeners: &listeners, Containers: []api.OperatorContainer{{Name: "operator", Image: api.ImageRef{Name: "operator", Tag: "v1"}}}})
 	cfg.BoxTypes[0].Operators = map[string]api.BoxOperator{"controlplane-numa0": {}}
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)})
 	if err == nil || !strings.Contains(err.Error(), "duplicate Deployment") {
 		t.Errorf("expected duplicate Deployment error, got %v", err)
@@ -244,8 +247,9 @@ func TestMissingSSHBundleBlocksApplyButAllowsNodeRelease(t *testing.T) {
 	if err := r.Create(t.Context(), trust); err != nil {
 		t.Fatal(err)
 	}
-	r.GlobalConfig.Config.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: trust.Name}, Key: "ssh-ca.pub"}
-	publishCertificateConfig(t, r)
+	palette, _ := r.GlobalConfig.Get()
+	palette.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: trust.Name}, Key: "ssh-ca.pub"}
+	publishCertificateConfig(t, r, palette)
 	node.Labels = map[string]string{"pool": "current"}
 	if err := r.Update(t.Context(), node); err != nil {
 		t.Fatal(err)
@@ -285,7 +289,9 @@ func TestMissingSSHBundleBlocksApplyButAllowsNodeRelease(t *testing.T) {
 
 func TestMissingSSHBundleDoesNotPermitStalePaletteWrites(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	r.GlobalConfig.Config.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "ssh-trust"}, Key: "ssh-ca.pub"}
+	palette, _ := r.GlobalConfig.Get()
+	palette.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "ssh-trust"}, Key: "ssh-ca.pub"}
+	r.GlobalConfig.Set(palette)
 	// The informer snapshot still advertises this box, but the authoritative
 	// palette no longer does. The unrelated dataplane must not be created.
 	cfg := &api.YanetConfig{}
@@ -297,8 +303,8 @@ func TestMissingSSHBundleDoesNotPermitStalePaletteWrites(t *testing.T) {
 	if err := r.Update(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)}); err == nil || !strings.Contains(err.Error(), "SSH trust") {
-		t.Fatalf("expected unavailable SSH source, got %v", err)
+	if result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)}); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("expected reconcile to wait for the missing box: %+v, %v", result, err)
 	}
 	deps := &appsv1.DeploymentList{}
 	if err := r.List(t.Context(), deps); err != nil {
@@ -323,8 +329,9 @@ func TestUnavailableSSHBundleKeepsLiveCredentialWorkloads(t *testing.T) {
 	if err := r.Create(t.Context(), trust); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &r.GlobalConfig.Config
+	cfg, _ := r.GlobalConfig.Get()
 	cfg.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: trust.Name}, Key: "ssh-ca.pub"}
+	publishCertificateConfig(t, r, cfg)
 	startCertificateWorkloads(t, r, y)
 	dep := certificateWorkload(t, r, "dataplane")
 	writer := certificateWorkload(t, r, "credential-delivery")
@@ -338,7 +345,7 @@ func TestUnavailableSSHBundleKeepsLiveCredentialWorkloads(t *testing.T) {
 	}
 	cfg.Components.Dataplane.Image.Tag = "next"
 	cfg.Certificates.Duration = "87601h"
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	trust.Data["ssh-ca.pub"] = "invalid test bundle"
 	if err := r.Update(t.Context(), trust); err != nil {
 		t.Fatal(err)

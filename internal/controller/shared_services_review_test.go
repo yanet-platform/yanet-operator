@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/helpers"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	corev1 "k8s.io/api/core/v1"
@@ -68,7 +69,7 @@ func TestYanetConfigReconcileIsolatesServiceApplyFailures(t *testing.T) {
 		},
 	).Build()
 	r := &YanetConfigReconciler{
-		Client: cl, Scheme: scheme, GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{},
+		Client: cl, Scheme: scheme, GlobalConfig: &configsnapshot.Store{},
 	}
 	if _, err := r.Reconcile(testContext, ctrl.Request{}); err == nil {
 		t.Fatal("foreign Service must produce a retryable reconciliation error")
@@ -120,7 +121,7 @@ func TestYanetConfigReconcilePreservesAmbiguousServiceAcrossBoxTypes(t *testing.
 	scheme := newSchemeForTest(t)
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, first).Build()
 	r := &YanetConfigReconciler{
-		Client: cl, Scheme: scheme, GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{},
+		Client: cl, Scheme: scheme, GlobalConfig: &configsnapshot.Store{},
 	}
 	if _, err := r.Reconcile(testContext, ctrl.Request{}); err != nil {
 		t.Fatalf("initial reconcile: %v", err)
@@ -187,7 +188,7 @@ func TestYanetConfigReconcilePruningChecksObservedServiceVersion(t *testing.T) {
 			},
 		}).Build()
 	r := &YanetConfigReconciler{
-		Client: cl, Scheme: scheme, GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{},
+		Client: cl, Scheme: scheme, GlobalConfig: &configsnapshot.Store{},
 	}
 	if _, err := r.Reconcile(testContext, ctrl.Request{}); err == nil {
 		t.Fatal("stale ownership check must result in a retry, not deletion")
@@ -241,7 +242,7 @@ func TestYanetConfigReconcileScopesNUMAByNamespaceBoxIndependentlyOfNodes(t *tes
 	scheme := newSchemeForTest(t)
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 	r := &YanetConfigReconciler{
-		Client: cl, Scheme: scheme, GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{},
+		Client: cl, Scheme: scheme, GlobalConfig: &configsnapshot.Store{},
 	}
 	assertServices := func(want []string) {
 		t.Helper()
@@ -306,11 +307,11 @@ func TestYanetConfigReconcileHonorsStopPublishedBeforeServiceWrite(t *testing.T)
 					Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
 				})
 			}
-			snapshot := &yanetv1alpha1.MutexYanetConfigSpec{}
+			snapshot := &configsnapshot.Store{}
 			publishStop := func() {
-				snapshot.Lock.Lock()
-				defer snapshot.Lock.Unlock()
-				snapshot.Config.Stop = true
+				spec, _ := snapshot.Get()
+				spec.Stop = true
+				snapshot.Set(spec)
 			}
 			writes := 0
 			scheme := newSchemeForTest(t)
@@ -403,7 +404,7 @@ func TestYanetConfigReconcileKeepsDeclaredNetlinkServiceWhenDisabled(t *testing.
 			scheme := newSchemeForTest(t)
 			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, installation, node).Build()
 			r := &YanetConfigReconciler{
-				Client: cl, Scheme: scheme, GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{},
+				Client: cl, Scheme: scheme, GlobalConfig: &configsnapshot.Store{},
 			}
 			reconcile := func() {
 				t.Helper()

@@ -137,19 +137,10 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 	logger := log.FromContext(ctx).WithValues("yanet", yanet.Name, "namespace", yanet.Namespace)
 
 	// Global stop is a strict freeze, including finalizer and deletion writes.
-	cfgSpec, configLoaded := r.snapshotYanetConfig()
-	if !configLoaded {
-		// The config controller may not have populated the in-memory snapshot
-		// yet after manager startup. Read the singleton once before any write so
-		// a persisted global stop cannot be bypassed during that window.
-		persisted := &yanetv1alpha1.YanetConfig{}
-		if err := r.Client.Get(ctx, types.NamespacedName{Name: yanetv1alpha1.YanetConfigName}, persisted); err == nil {
-			cfgSpec = *persisted.Spec.DeepCopy()
-			configLoaded = true
-		} else if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("read YanetConfig before reconcile: %w", err)
-		}
+	if _, err := r.GlobalConfig.Refresh(ctx, r.Client); err != nil {
+		return ctrl.Result{}, fmt.Errorf("read YanetConfig before reconcile: %w", err)
 	}
+	cfgSpec, configLoaded := r.GlobalConfig.Get()
 	if configLoaded && cfgSpec.Stop {
 		logger.Info("YanetConfig.spec.stop is true, skipping reconcile")
 		return ctrl.Result{}, nil
@@ -917,34 +908,10 @@ var errGlobalStop = errors.New("YanetConfig.spec.stop is true")
 // the config watcher must remain able to publish a stop while a call is blocked.
 // An API request already in flight cannot be withdrawn by this guard.
 func (r *YanetReconciler) checkGlobalStop() error {
-	if r.GlobalConfig == nil {
-		return nil
-	}
-	r.GlobalConfig.Lock.Lock()
-	defer r.GlobalConfig.Lock.Unlock()
-	if r.GlobalConfig.Config.Stop {
+	if r.GlobalConfig.Stopped() {
 		return errGlobalStop
 	}
 	return nil
-}
-
-// snapshotYanetConfig reads the in-memory YanetConfig snapshot
-// maintained by YanetConfigReconciler, returning (Spec, true) when
-// it is populated, or (zero, false) when the snapshot is empty.
-//
-// Steady-state rendering relies on this watcher-maintained snapshot. Before
-// the snapshot is populated, reconcileYanet also checks the singleton in the
-// API so a persisted stop is honored during startup.
-func (r *YanetReconciler) snapshotYanetConfig() (yanetv1alpha1.YanetConfigSpec, bool) {
-	if r.GlobalConfig == nil {
-		return yanetv1alpha1.YanetConfigSpec{}, false
-	}
-	r.GlobalConfig.Lock.Lock()
-	defer r.GlobalConfig.Lock.Unlock()
-	if len(r.GlobalConfig.Config.BoxTypes) == 0 && !r.GlobalConfig.Config.Stop {
-		return yanetv1alpha1.YanetConfigSpec{}, false
-	}
-	return *r.GlobalConfig.Config.DeepCopy(), true
 }
 
 // listNodesForYanet lists the nodes that match Yanet.spec.nodeSelector.

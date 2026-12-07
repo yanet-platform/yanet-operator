@@ -25,6 +25,7 @@ import (
 	"time"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,7 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func TestYanetConfigReconcileSerializesSnapshotReadAndPublication(t *testing.T) {
+func TestSnapshotOlderRefreshCannotOverwriteNewerStop(t *testing.T) {
 	testContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	config := &yanetv1alpha1.YanetConfig{
@@ -41,7 +42,7 @@ func TestYanetConfigReconcileSerializesSnapshotReadAndPublication(t *testing.T) 
 	}
 	scheme := newSchemeForTest(t)
 	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config).Build()
-	snapshot := &yanetv1alpha1.MutexYanetConfigSpec{}
+	snapshot := &configsnapshot.Store{}
 	readStarted := make(chan struct{})
 	releaseRead := make(chan struct{})
 	var releaseOnce sync.Once
@@ -65,20 +66,15 @@ func TestYanetConfigReconcileSerializesSnapshotReadAndPublication(t *testing.T) 
 			}
 		},
 	})
-	r := &YanetConfigReconciler{Client: cl, Scheme: scheme, GlobalConfig: snapshot}
 	firstDone := make(chan error, 1)
 	go func() {
-		_, err := r.Reconcile(testContext, ctrl.Request{})
+		_, err := snapshot.Refresh(testContext, cl)
 		firstDone <- err
 	}()
 	select {
 	case <-readStarted:
 	case <-testContext.Done():
 		t.Fatal("snapshot read did not start")
-	}
-	if snapshot.Lock.TryLock() {
-		snapshot.Lock.Unlock()
-		t.Error("snapshot fetch must hold the publication lock so an old read cannot overwrite a newer config")
 	}
 	latest := &yanetv1alpha1.YanetConfig{}
 	if err := base.Get(testContext, client.ObjectKeyFromObject(config), latest); err != nil {
@@ -90,34 +86,30 @@ func TestYanetConfigReconcileSerializesSnapshotReadAndPublication(t *testing.T) 
 	}
 	secondDone := make(chan error, 1)
 	go func() {
-		_, err := r.Reconcile(testContext, ctrl.Request{})
+		_, err := snapshot.Refresh(testContext, cl)
 		secondDone <- err
 	}()
-	// The newer read must wait for the older read to publish, rather than
-	// publish stop=true and then let the older read overwrite it with false.
 	select {
 	case err := <-secondDone:
 		if err != nil {
-			t.Errorf("newer reconcile: %v", err)
+			t.Fatalf("newer refresh: %v", err)
 		}
-		t.Error("newer refresh completed before the in-flight snapshot was published")
-		secondDone <- nil
-	case <-time.After(50 * time.Millisecond):
+	case <-testContext.Done():
+		t.Fatal("newer refresh did not publish while the older read was in flight")
+	}
+	if !snapshot.Stopped() {
+		t.Fatal("newer refresh did not publish stop")
 	}
 	release()
-	for _, done := range []<-chan error{firstDone, secondDone} {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("reconcile: %v", err)
-			}
-		case <-testContext.Done():
-			t.Fatal("concurrent snapshot refresh did not finish")
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("older refresh: %v", err)
 		}
+	case <-testContext.Done():
+		t.Fatal("older refresh did not finish")
 	}
-	snapshot.Lock.Lock()
-	defer snapshot.Lock.Unlock()
-	if !snapshot.Config.Stop {
+	if !snapshot.Stopped() {
 		t.Fatal("older in-flight refresh replaced the latest global stop")
 	}
 }
@@ -140,19 +132,18 @@ func TestYanetConfigReconcilePublishesIndependentSnapshot(t *testing.T) {
 				return nil
 			},
 		}).Build()
-	snapshot := &yanetv1alpha1.MutexYanetConfigSpec{}
+	snapshot := &configsnapshot.Store{}
 	r := &YanetConfigReconciler{Client: cl, Scheme: scheme, GlobalConfig: snapshot}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	fetched.Spec.BoxTypes[0].Name = "changed"
 	delete(fetched.Spec.BoxTypes[0].Operators, "route")
-	snapshot.Lock.Lock()
-	defer snapshot.Lock.Unlock()
-	if snapshot.Config.BoxTypes[0].Name != "release" {
+	spec, _ := snapshot.Get()
+	if spec.BoxTypes[0].Name != "release" {
 		t.Fatal("snapshot retained a reference to the fetched slice")
 	}
-	if _, ok := snapshot.Config.BoxTypes[0].Operators["route"]; !ok {
+	if _, ok := spec.BoxTypes[0].Operators["route"]; !ok {
 		t.Fatal("snapshot retained a reference to the fetched map")
 	}
 }
@@ -178,30 +169,28 @@ func TestYanetConfigReconcileClearsSnapshotOnRefreshError(t *testing.T) {
 						return c.Get(ctx, key, obj, opts...)
 					},
 				}).Build()
-			snapshot := &yanetv1alpha1.MutexYanetConfigSpec{Config: minimalConfig()}
+			snapshot := &configsnapshot.Store{}
+			snapshot.Set(minimalConfig())
 			r := &YanetConfigReconciler{Client: cl, Scheme: scheme, GlobalConfig: snapshot}
 			if _, err := r.Reconcile(context.Background(), ctrl.Request{}); !errors.Is(err, readErr) {
 				t.Fatalf("refresh failure must be returned for retry: %v", err)
 			}
-			snapshot.Lock.Lock()
-			cleared := reflect.DeepEqual(snapshot.Config, yanetv1alpha1.YanetConfigSpec{})
-			snapshot.Lock.Unlock()
-			if !cleared {
+			spec, loaded := snapshot.Get()
+			if loaded || !reflect.DeepEqual(spec, yanetv1alpha1.YanetConfigSpec{}) {
 				t.Fatal("failed refresh must clear the snapshot without relying on a watch mapper")
 			}
 			if _, err := r.Reconcile(context.Background(), ctrl.Request{}); err != nil {
 				t.Fatalf("retry refresh: %v", err)
 			}
-			snapshot.Lock.Lock()
-			defer snapshot.Lock.Unlock()
-			if !snapshot.Config.Stop || snapshot.Config.UpdateWindow != 17 {
+			spec, loaded = snapshot.Get()
+			if !loaded || !spec.Stop || spec.UpdateWindow != 17 {
 				t.Fatal("successful retry must publish the newer snapshot after the failed read")
 			}
 		})
 	}
 }
 
-func TestMapConfigToYanetsRefreshErrorPreservesSubsequentPublication(t *testing.T) {
+func TestMapConfigToYanetsOnlyEnqueuesInstallations(t *testing.T) {
 	testContext := context.Background()
 	config := &yanetv1alpha1.YanetConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: yanetv1alpha1.YanetConfigName},
@@ -213,34 +202,20 @@ func TestMapConfigToYanetsRefreshErrorPreservesSubsequentPublication(t *testing.
 	}
 	scheme := newSchemeForTest(t)
 	base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config, installation).Build()
-	snapshot := &yanetv1alpha1.MutexYanetConfigSpec{Config: minimalConfig()}
-	configReconciler := &YanetConfigReconciler{Client: base, Scheme: scheme, GlobalConfig: snapshot}
+	snapshot := &configsnapshot.Store{}
+	snapshot.Set(minimalConfig())
 	cl := interceptor.NewClient(base, interceptor.Funcs{
 		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
-			return errors.New("config read failed")
-		},
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			snapshot.Lock.Lock()
-			cleared := reflect.DeepEqual(snapshot.Config, yanetv1alpha1.YanetConfigSpec{})
-			snapshot.Lock.Unlock()
-			if !cleared {
-				t.Error("failed refresh must clear the stale snapshot before fan-out")
-			}
-			// Publish a newer stop while the failed watch mapper is still running.
-			if _, err := configReconciler.Reconcile(ctx, ctrl.Request{}); err != nil {
-				return err
-			}
-			return c.List(ctx, list, opts...)
+			t.Error("mapper must not fetch the singleton")
+			return errors.New("unexpected read")
 		},
 	})
 	r := &YanetReconciler{Client: cl, Scheme: scheme, GlobalConfig: snapshot}
 	requests := r.mapConfigToYanets(testContext, config)
 	if len(requests) != 1 || requests[0].NamespacedName != client.ObjectKeyFromObject(installation) {
-		t.Fatalf("refresh failure must still enqueue installations: %+v", requests)
+		t.Fatalf("unexpected mapped requests: %+v", requests)
 	}
-	snapshot.Lock.Lock()
-	defer snapshot.Lock.Unlock()
-	if !snapshot.Config.Stop {
-		t.Fatal("failed watch mapper erased the subsequently published stop")
+	if spec, loaded := snapshot.Get(); !loaded || !reflect.DeepEqual(spec, minimalConfig()) {
+		t.Fatal("mapper changed the published snapshot")
 	}
 }

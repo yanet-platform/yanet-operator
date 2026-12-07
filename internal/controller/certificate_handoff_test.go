@@ -66,7 +66,6 @@ func certificateWorkload(t *testing.T, r *YanetReconciler, component string) *ap
 
 func startCertificateWorkloads(t *testing.T, r *YanetReconciler, y *api.Yanet) {
 	t.Helper()
-	publishCertificateConfig(t, r)
 	reconcileCertificates(t, r, y)
 	markCertificatesIssued(t, r)
 	reconcileCertificates(t, r, y)
@@ -118,7 +117,9 @@ func TestManagedCertificatesDrainDespiteCertificateFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "stop" {
-				r.GlobalConfig.Config.Stop = true
+				cfg, _ := r.GlobalConfig.Get()
+				cfg.Stop = true
+				publishCertificateConfig(t, r, cfg)
 			}
 			if mode == "foreign-certificate" {
 				c := listCertificates(t, r)[0].DeepCopy()
@@ -182,13 +183,13 @@ func TestManagedCertificatesFinalPodPreflightBeforeWrites(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			r, y, _ := certificateEnvironment(t)
-			cfg := &r.GlobalConfig.Config
+			cfg, _ := r.GlobalConfig.Get()
 			cfg.Patches = []api.NamedPatch{{Name: tc.name, Patch: runtime.RawExtension{Raw: []byte(tc.patch)}}}
 			cfg.BoxTypes[0].Components.Controlplane.Patches = []string{tc.name}
-			if _, err := (&api.YanetConfigCustomValidator{}).ValidateCreate(ctx, &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: *cfg}); err != nil {
+			if _, err := (&api.YanetConfigCustomValidator{}).ValidateCreate(ctx, &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: cfg}); err != nil {
 				t.Fatalf("palette must pass admission before final composition: %v", err)
 			}
-			publishCertificateConfig(t, r)
+			publishCertificateConfig(t, r, cfg)
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected final Pod conflict containing %q: %v", tc.want, err)

@@ -88,10 +88,10 @@ References: [Go Test Comments](https://go.dev/wiki/TestComments),
 
 ### Snapshot and ownership
 
-Both reconcilers share one `*MutexYanetConfigSpec`. Read and publish deep copies
-under its mutex; never keep references to mutable protected data. Config watch
-mapping refreshes the snapshot before enqueueing installations. Serialized reads
-and publication prevent an older read from replacing a newer stop flag.
+Both reconcilers share one `*configsnapshot.Store`. Readers receive deep copies.
+Config watch mapping only enqueues installations, which refresh the snapshot
+before rendering. The store orders publications without locking across API reads,
+so an older read cannot replace a newer stop flag.
 
 An installation owns its Deployments/ConfigMaps. `YanetConfig/config` owns shared
 Services. Ownership checks include the controller reference, kind, group and UID;

@@ -52,8 +52,8 @@ func TestReconcileReviewSelectorSwapReleasesFormerNodes(t *testing.T) {
 	a, b := reviewInstallation("a", "node-1"), reviewInstallation("b", "node-2")
 	n1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: a.Spec.NodeSelector}}
 	n2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2", Labels: b.Spec.NodeSelector}}
-	r, cfg := makeReconcilerEnv(t, a, b, n1, n2)
-	cfg.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, a, b, n1, n2)
+	setConfig(t, r.Client, minimalConfig())
 	reconcileAndRead(t, r, a)
 	reconcileAndRead(t, r, b)
 	deps := reviewDeployments(t, r)
@@ -119,8 +119,9 @@ func TestReconcileReviewDisabledConflictDrainsOwnedWorkloads(t *testing.T) {
 			a, b := reviewInstallation("a", "node-1"), reviewInstallation("b", "node-2")
 			n1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: a.Spec.NodeSelector}}
 			n2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2", Labels: b.Spec.NodeSelector}}
-			r, cfg := makeReconcilerEnv(t, a, b, n1, n2)
-			cfg.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, a, b, n1, n2)
+			palette := minimalConfig()
+			setConfig(t, r.Client, palette)
 			reconcileAndRead(t, r, a)
 			reconcileAndRead(t, r, b)
 			before := reviewDeployments(t, r)
@@ -132,7 +133,8 @@ func TestReconcileReviewDisabledConflictDrainsOwnedWorkloads(t *testing.T) {
 			if mode == "report-only" {
 				a.Spec.AutoSync = &disabled
 			}
-			cfg.Config.Stop = mode == "stop"
+			palette.Stop = mode == "stop"
+			setConfig(t, r.Client, palette)
 			if err := r.Update(testCtx, a); err != nil {
 				t.Fatal(err)
 			}
@@ -161,8 +163,8 @@ func TestReconcileReviewRetainedOrphansReportDrift(t *testing.T) {
 	testCtx := context.Background()
 	y := reviewInstallation("orphan-review", "node-1")
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}}
-	r, cfg := makeReconcilerEnv(t, y, n)
-	cfg.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, y, n)
+	setConfig(t, r.Client, minimalConfig())
 	reconcileAndRead(t, r, y)
 	before := reviewDeployments(t, r)
 	if len(before) != 2 {
@@ -226,7 +228,7 @@ func TestReconcileReviewInlineConfigDrift(t *testing.T) {
 			testCtx := context.Background()
 			y := reviewInstallation("inline-review", "node-1")
 			n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}}
-			r, cfg := makeReconcilerEnv(t, y, n)
+			r, _ := makeReconcilerEnv(t, y, n)
 			// Model the API-assigned identity missing from the fake client's Create.
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Create: func(requestCtx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -236,8 +238,9 @@ func TestReconcileReviewInlineConfigDrift(t *testing.T) {
 					return c.Create(requestCtx, obj, opts...)
 				},
 			})
-			cfg.Config = minimalConfig()
-			cfg.Config.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+			palette := minimalConfig()
+			palette.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+			setConfig(t, r.Client, palette)
 			reconcileAndRead(t, r, y)
 			cms := &corev1.ConfigMapList{}
 			if err := r.List(testCtx, cms); err != nil {
@@ -311,9 +314,10 @@ func TestReconcileReviewRetainedConfigMapReportsDrift(t *testing.T) {
 	testCtx := context.Background()
 	y := reviewInstallation("config-orphan-review", "node-1")
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}}
-	r, cfg := makeReconcilerEnv(t, y, n)
-	cfg.Config = minimalConfig()
-	cfg.Config.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+	r, _ := makeReconcilerEnv(t, y, n)
+	palette := minimalConfig()
+	palette.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+	setConfig(t, r.Client, palette)
 	reconcileAndRead(t, r, y)
 	cms := &corev1.ConfigMapList{}
 	if err := r.List(testCtx, cms); err != nil {

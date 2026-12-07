@@ -56,7 +56,7 @@ func TestOnlinePolicyUpdatesWithoutDeploymentWritesOrCertificateReadiness(t *tes
 	if err := r.Create(t.Context(), other); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &r.GlobalConfig.Config
+	cfg, _ := r.GlobalConfig.Get()
 	numa := int32(2)
 	cfg.Components.Controlplane.Numa = &numa
 	cfg.UpdateWindow = 1800
@@ -72,7 +72,7 @@ func TestOnlinePolicyUpdatesWithoutDeploymentWritesOrCertificateReadiness(t *tes
 		api.CertificateProfile{Name: "dual-client", Component: "dual", Container: "dual", MountPath: "/certs/dual-client",
 			Usage: "client", GatewayPermissions: []string{"/example.v1.Service/Read"}},
 	)
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	convergeOnlinePolicy(t, r, y)
 	onBothNodes := []*corev1.Node{node, other}
 	for _, n := range onBothNodes {
@@ -131,7 +131,7 @@ func TestOnlinePolicyUpdatesWithoutDeploymentWritesOrCertificateReadiness(t *tes
 	r.lastUpdateTS = time.Now()
 	r.lastUpdateHost = "unrelated.example.test"
 	cfg.Certificates.AdditionalGatewayAccounts = []api.GatewayAccount{{Username: "alice", Permissions: []string{"/example.v1.Service/Write"}}}
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	reconcileCertificates(t, r, y)
 	projected := map[string]map[string]string{}
 	for _, n := range onBothNodes {
@@ -164,7 +164,7 @@ func TestOnlinePolicyUpdatesWithoutDeploymentWritesOrCertificateReadiness(t *tes
 
 	cfg.Certificates.AdditionalGatewayAccounts = nil
 	cfg.Certificates.Profiles[2].GatewayPermissions = nil
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	reconcileCertificates(t, r, y)
 	for _, n := range onBothNodes {
 		_, bundle := readPolicyConfigMap(t, r, y, n)

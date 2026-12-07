@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 )
 
@@ -46,7 +47,7 @@ type YanetReconciler struct {
 	Recorder  events.EventRecorder
 	// GlobalConfig is the in-memory v1alpha1 YanetConfig snapshot
 	// maintained by YanetConfigReconciler.
-	GlobalConfig *yanetv1alpha1.MutexYanetConfigSpec
+	GlobalConfig *configsnapshot.Store
 	// ManageCertificates opts into watching the optional cert-manager v1 API.
 	ManageCertificates bool
 
@@ -153,7 +154,7 @@ func (r *YanetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // Filter by the in-memory reference before any API inventory, then fan out only
 // within the source namespace (ConfigMapKeySelector is namespace-local).
 func (r *YanetReconciler) mapSSHTrustToYanets(ctx context.Context, obj client.Object) []ctrl.Request {
-	config, loaded := r.snapshotYanetConfig()
+	config, loaded := r.GlobalConfig.Get()
 	if !loaded || config.Certificates == nil || config.Certificates.SSHTrustBundle == nil || obj.GetName() != config.Certificates.SSHTrustBundle.Name {
 		return nil
 	}
@@ -174,13 +175,9 @@ func (r *YanetReconciler) mapSSHTrustToYanets(ctx context.Context, obj client.Ob
 // spec changes (e.g. hugepages count/size) trigger a re-reconcile of
 // all installations that depend on the config snapshot.
 func (r *YanetReconciler) mapConfigToYanets(ctx context.Context, _ client.Object) []ctrl.Request {
-	if _, err := refreshYanetConfigSnapshot(ctx, r.Client, r.GlobalConfig); err != nil {
-		// Refresh already cleared the failed read under the publication lock.
-		// Clearing here could erase a newer snapshot published in the meantime.
-		log.FromContext(ctx).Error(err, "failed to refresh YanetConfig snapshot before enqueueing Yanet resources")
-	}
 	list := &yanetv1alpha1.YanetList{}
 	if err := r.Client.List(ctx, list); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list Yanet installations for config change")
 		return nil
 	}
 	out := make([]ctrl.Request, 0, len(list.Items))

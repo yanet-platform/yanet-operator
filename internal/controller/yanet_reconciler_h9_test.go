@@ -25,6 +25,7 @@ import (
 	"time"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -85,7 +86,7 @@ func TestUpdateStatus_RetriesOnConflict(t *testing.T) {
 	r := &YanetReconciler{
 		Client:       cl,
 		Scheme:       s,
-		GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{},
+		GlobalConfig: &configsnapshot.Store{},
 	}
 
 	mutateCalls := 0
@@ -480,12 +481,11 @@ func TestReconcileYanet_PruneFailureReturnsErrorAndDegrades(t *testing.T) {
 		}).
 		Build()
 	r := &YanetReconciler{
-		Client: cl,
-		Scheme: s,
-		GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{
-			Config: minimalConfig(),
-		},
+		Client:       cl,
+		Scheme:       s,
+		GlobalConfig: &configsnapshot.Store{},
 	}
+	setConfig(t, cl, minimalConfig())
 
 	result, err := r.reconcileYanet(context.Background(), yanet)
 	if err == nil || !strings.Contains(err.Error(), "prune orphans") {
@@ -670,8 +670,8 @@ func TestReconcile_EmitsBoxTypeNotFoundEvent(t *testing.T) {
 		},
 		Spec: yanetv1alpha1.YanetSpec{BoxType: "no-such-box"},
 	}
-	r, snap := makeReconcilerEnv(t, yanet)
-	snap.Config = minimalConfig() // only "release" exists
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig()) // only "release" exists
 	rec := events.NewFakeRecorder(8)
 	r.Recorder = rec
 
