@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 )
 
@@ -92,15 +93,15 @@ func publish(source, destination, trustFile string, identity Identity, now time.
 	if projectionErr != nil {
 		return "", fmt.Errorf("resolve Secret generation: %w", projectionErr)
 	}
-	cert, certReadErr := os.ReadFile(filepath.Join(generation, "tls.crt"))
+	cert, certReadErr := readRegularFile(nil, filepath.Join(generation, "tls.crt"))
 	if certReadErr != nil {
 		return "", certReadErr
 	}
-	key, keyReadErr := os.ReadFile(filepath.Join(generation, "tls.key"))
+	key, keyReadErr := readRegularFile(nil, filepath.Join(generation, "tls.key"))
 	if keyReadErr != nil {
 		return "", keyReadErr
 	}
-	trust, trustReadErr := os.ReadFile(trustFile) // #nosec G304 -- The independent trust path is selected by the trusted delivery configuration.
+	trust, trustReadErr := readRegularFile(nil, trustFile)
 	if trustReadErr != nil {
 		return "", trustReadErr
 	}
@@ -197,22 +198,22 @@ func checkInstalled(destination, trustFile string, identity Identity, now time.T
 		return trustPathErr
 	}
 	trustFile = pinnedTrust
-	cert, certReadErr := root.ReadFile("tls.crt")
+	cert, certReadErr := readRegularFile(root, "tls.crt")
 	if certReadErr != nil {
 		return certReadErr
 	}
-	key, keyReadErr := root.ReadFile("tls.key")
+	key, keyReadErr := readRegularFile(root, "tls.key")
 	if keyReadErr != nil {
 		return keyReadErr
 	}
-	trust, trustReadErr := root.ReadFile("ca.crt")
+	trust, trustReadErr := readRegularFile(root, "ca.crt")
 	if trustReadErr != nil {
 		return trustReadErr
 	}
 	if validateErr := Validate(cert, key, trust, identity, now); validateErr != nil {
 		return validateErr
 	}
-	requiredTrust, requiredTrustErr := os.ReadFile(trustFile) // #nosec G304 -- Independent trust or the pinned offline path is selected by trusted delivery configuration.
+	requiredTrust, requiredTrustErr := readRegularFile(nil, trustFile)
 	if requiredTrustErr != nil {
 		return requiredTrustErr
 	}
@@ -257,7 +258,7 @@ func writeSynced(name string, data []byte) (err error) {
 }
 
 func syncDirectory(name string) (err error) {
-	f, err := os.Open(name) // #nosec G304 -- Only the trusted destination or its private MkdirTemp directory is synced.
+	f, err := os.OpenFile(name, nonblockingRead|syscall.O_DIRECTORY, 0) // #nosec G304 -- Only the trusted destination or its private MkdirTemp directory is synced.
 	if err != nil {
 		return err
 	}

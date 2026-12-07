@@ -97,7 +97,7 @@ func publishPolicyFiles(destination string, files map[string][]byte) (bool, erro
 	for _, name := range []string{"identities.yaml", "permissions.yaml", "ssh-ca.pub"} {
 		filename := filepath.Join(destination, name)
 		data, exists := files[name]
-		current, err := os.ReadFile(filename) // #nosec G304 -- Fixed filenames under the configured persistent mount.
+		current, err := readRegularFile(nil, filename)
 		if err != nil && !os.IsNotExist(err) {
 			return changed, err
 		}
@@ -141,7 +141,7 @@ func checkPolicyFiles(destination string, expected map[string][]byte) error {
 		if expected == nil && name == "ssh-ca.pub" {
 			continue
 		}
-		value, err := os.ReadFile(filepath.Join(destination, name)) // #nosec G304 -- Fixed filenames under the configured persistent mount.
+		value, err := readRegularFile(nil, filepath.Join(destination, name))
 		want, exists := expected[name]
 		if expected != nil && !exists && os.IsNotExist(err) {
 			continue

@@ -47,7 +47,7 @@ func Run(ctx context.Context, args []string) error {
 	lastGeneration := ""
 	var durable durableCurrent
 	defer durable.forget()
-	for {
+	for ctx.Err() == nil {
 		generation, err := publish(*source, *destination, *trust, identity, time.Now(), &durable)
 		if err != nil {
 			slog.Error("credential delivery failed", "error", err)
@@ -61,4 +61,5 @@ func Run(ctx context.Context, args []string) error {
 		case <-ticker.C:
 		}
 	}
+	return nil
 }
