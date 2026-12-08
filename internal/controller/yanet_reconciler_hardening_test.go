@@ -578,10 +578,8 @@ func TestSetConditionsDegraded_ClearsReady(t *testing.T) {
 // H5: pod aggregation
 // ---------------------------------------------------------------------------
 
-func TestCollectPods_GroupsByPhaseAndReportsRunningDataplaneTags(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-	}
+func TestReconcile_ReportsRunningDataplaneTags(t *testing.T) {
+	yanet := reviewYanet()
 	pod := func(name, component, image string, phase corev1.PodPhase) *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -592,32 +590,53 @@ func TestCollectPods_GroupsByPhaseAndReportsRunningDataplaneTags(t *testing.T) {
 				{Name: component, Image: image},
 				{Name: "exporter", Image: "registry.example:5000/exporter:9.9"},
 			}},
-			Status: corev1.PodStatus{Phase: phase},
+			Status: corev1.PodStatus{Phase: phase, ContainerStatuses: []corev1.ContainerStatus{
+				{Name: component, Image: image, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				{Name: "exporter", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			}},
 		}
 	}
 	foreign := pod("p-foreign", "dataplane", "registry.example/dp:foreign", corev1.PodRunning)
 	foreign.Labels[manifests.LabelYanet] = "another-yanet"
+	old := pod("p-old", "dataplane", "registry.example:5000/yanet/dp:0.8.0@sha256:0123", corev1.PodRunning)
 	r, _ := makeReconcilerEnv(t,
-		yanet, foreign,
-		pod("p-old", "dataplane", "registry.example:5000/yanet/dp:0.8.0@sha256:0123", corev1.PodRunning),
+		yanet, foreign, old,
 		pod("p-new", "dataplane", "registry.example:5000/yanet/dp:0.8.1", corev1.PodRunning),
 		pod("p-pending", "dataplane", "registry.example/dp:0.9.0", corev1.PodPending),
 		pod("p-controlplane", "controlplane", "registry.example/cp:0.7.0", corev1.PodRunning),
 	)
-	out, version, err := collectPods(context.Background(), r.Client, yanet)
-	if err != nil {
+	setConfig(t, r.Client, minimalConfig())
+	checkStatus := func(wantVersion string) {
+		t.Helper()
+		if _, err := reviewReconcile(t.Context(), r, yanet); err != nil {
+			t.Fatal(err)
+		}
+		current := &yanetv1alpha1.Yanet{}
+		if err := r.Get(t.Context(), client.ObjectKeyFromObject(yanet), current); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := current.Status.Pods[corev1.PodRunning], []string{"p-controlplane", "p-new", "p-old"}; !slices.Equal(got, want) {
+			t.Errorf("Running bucket: got %v want %v", got, want)
+		}
+		if got := current.Status.Pods[corev1.PodPending]; !slices.Equal(got, []string{"p-pending"}) {
+			t.Errorf("Pending bucket: got %v want [p-pending]", got)
+		}
+		if got := current.Status.Version; got != wantVersion {
+			t.Errorf("version: got %q want %q", got, wantVersion)
+		}
+	}
+	checkStatus("0.8.0,0.8.1")
+
+	// The exporter keeps running, so the Pod phase is unchanged even though
+	// the dataplane container is now waiting to restart.
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(old), old); err != nil {
 		t.Fatal(err)
 	}
-
-	if got, want := out[corev1.PodRunning], []string{"p-controlplane", "p-new", "p-old"}; !slices.Equal(got, want) {
-		t.Errorf("Running bucket: got %v want %v", got, want)
+	old.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+	if err := r.Status().Update(t.Context(), old); err != nil {
+		t.Fatal(err)
 	}
-	if got := out[corev1.PodPending]; !slices.Equal(got, []string{"p-pending"}) {
-		t.Errorf("Pending bucket: got %v want [p-pending]", got)
-	}
-	if version != "0.8.0,0.8.1" {
-		t.Errorf("version: got %q want %q", version, "0.8.0,0.8.1")
-	}
+	checkStatus("0.8.1")
 }
 
 // ---------------------------------------------------------------------------

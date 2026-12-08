@@ -180,8 +180,7 @@ func setConditionsDegraded(yanet *yanetv1alpha1.Yanet, reason, message string) {
 }
 
 // collectPods lists Pods labelled as ours, groups their names by phase and
-// reports the dataplane image tags of running Pods. An empty result is fine
-// and merely means no Pod has been scheduled yet.
+// reports the declared image tags of running dataplane containers.
 func collectPods(
 	ctx context.Context,
 	cl client.Client,
@@ -200,6 +199,11 @@ func collectPods(
 		p := &list.Items[i]
 		pods[p.Status.Phase] = append(pods[p.Status.Phase], p.Name)
 		if p.Status.Phase != corev1.PodRunning || p.Labels[manifests.LabelComponent] != string(helpers.KindDataplane) {
+			continue
+		}
+		if !slices.ContainsFunc(p.Status.ContainerStatuses, func(container corev1.ContainerStatus) bool {
+			return container.Name == yanetv1alpha1.DataplaneContainerName && container.State.Running != nil
+		}) {
 			continue
 		}
 		for _, container := range p.Spec.Containers {

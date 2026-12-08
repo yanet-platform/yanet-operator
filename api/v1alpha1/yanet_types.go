@@ -223,8 +223,9 @@ type YanetStatus struct {
 	// +optional
 	Services []string `json:"services,omitempty"`
 
-	// Version lists the dataplane image tags of running Pods, sorted and
-	// comma-separated. Several values mean a rollout is in progress.
+	// Version lists the distinct declared image tags of running dataplane
+	// containers, sorted and comma-separated. Several values mean that more
+	// than one tag is running, for example during a rollout or with autoSync disabled.
 	// +optional
 	Version string `json:"version,omitempty"`
 }
