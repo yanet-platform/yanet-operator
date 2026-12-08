@@ -60,31 +60,34 @@ var _ = Describe("Yanet owned resource watches", func() {
 		})
 
 		cm := &corev1.ConfigMap{}
-		Eventually(func() bool {
+		Eventually(func() (bool, error) {
 			list := &corev1.ConfigMapList{}
 			if err := k8sClient.List(ctx, list, client.InNamespace(namespace)); err != nil || len(list.Items) != 1 {
-				return false
+				return false, err
 			}
 			cm = list.Items[0].DeepCopy()
-			return cm.Data["config"] == "expected config"
+			return cm.Data["config"] == "expected config", nil
 		}, 15*time.Second, 100*time.Millisecond).Should(BeTrue())
 
 		// Let creation-triggered reconciles settle. The correction below must
 		// be triggered by the ConfigMap event, not a pending Deployment event.
-		Eventually(func() error { return k8sClient.Get(ctx, client.ObjectKeyFromObject(yanet), yanet) },
-			5*time.Second, 100*time.Millisecond).Should(Succeed())
-		Eventually(func() bool {
-			before := yanet.ResourceVersion
-			time.Sleep(200 * time.Millisecond)
-			return k8sClient.Get(ctx, client.ObjectKeyFromObject(yanet), yanet) == nil && yanet.ResourceVersion == before
-		}, 5*time.Second, 100*time.Millisecond).Should(BeTrue())
+		var version string
+		var stableSince time.Time
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(yanet), yanet)).To(Succeed())
+			g.Expect(yanet.Status.Sync.Synced).To(HaveLen(2))
+			if version != yanet.ResourceVersion {
+				version, stableSince = yanet.ResourceVersion, time.Now()
+			}
+			g.Expect(time.Since(stableSince)).To(BeNumerically(">=", 200*time.Millisecond))
+		}, 5*time.Second, 100*time.Millisecond).Should(Succeed())
 		cm.Data["config"] = "manual drift"
 		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
-		Eventually(func() string {
+		Eventually(func() (string, error) {
 			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(cm), cm); err != nil {
-				return ""
+				return "", err
 			}
-			return cm.Data["config"]
+			return cm.Data["config"], nil
 		}, 5*time.Second, 100*time.Millisecond).Should(Equal("expected config"))
 
 		pod := &corev1.Pod{
@@ -96,16 +99,18 @@ var _ = Describe("Yanet owned resource watches", func() {
 		}
 		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pod) })
-		podIsReported := func() bool {
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(yanet), yanet)).To(Succeed())
+		podIsReported := func() (bool, error) {
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(yanet), yanet); err != nil {
+				return false, err
+			}
 			for _, names := range yanet.Status.Pods {
 				for _, name := range names {
 					if name == pod.Name {
-						return true
+						return true, nil
 					}
 				}
 			}
-			return false
+			return false, nil
 		}
 		Eventually(podIsReported, 5*time.Second, 100*time.Millisecond).Should(BeTrue())
 		Consistently(podIsReported, time.Second, 100*time.Millisecond).Should(BeTrue())

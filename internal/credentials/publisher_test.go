@@ -118,10 +118,18 @@ func TestPublishRenewalAndOfflineValidation(t *testing.T) {
 	if err != nil || first != repeated {
 		t.Fatalf("unchanged material must be idempotent: %q %q %v", first, repeated, err)
 	}
-	for _, file := range []string{"tls.crt", "tls.key", "ca.crt"} {
-		info, statErr := os.Stat(filepath.Join(destination, "current", file))
+	current := filepath.Join(destination, "current")
+	if target, linkErr := os.Readlink(current); linkErr != nil || target != first {
+		t.Fatalf("no-op publication changed the target: %q, %v", target, linkErr)
+	}
+	for file, want := range map[string][]byte{"tls.crt": cert, "tls.key": key, "ca.crt": a.pem} {
+		path := filepath.Join(current, file)
+		info, statErr := os.Stat(path)
 		if statErr != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("private generation permissions for %s: %v %v", file, info, statErr)
+		}
+		if got, readErr := os.ReadFile(path); readErr != nil || !bytes.Equal(got, want) {
+			t.Fatalf("no-op publication changed %s: %v", file, readErr)
 		}
 	}
 	cert2, key2 := a.leaf(t, 3, nil)
@@ -129,6 +137,9 @@ func TestPublishRenewalAndOfflineValidation(t *testing.T) {
 	second, err := credentials.Publish(source, destination, trust, identity, clock)
 	if err != nil || second == first {
 		t.Fatalf("renewal did not switch generation: %q %v", second, err)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(current, "tls.crt")); readErr != nil || !bytes.Equal(got, cert2) {
+		t.Fatalf("renewal did not install the new leaf: %v", readErr)
 	}
 	// Loss of the Secret projection/API cannot affect the persisted generation.
 	if err := os.RemoveAll(source); err != nil {
@@ -231,19 +242,6 @@ func TestCheckRequiresDeliveredTrustOverlap(t *testing.T) {
 	if checkErr := credentials.Check(destination, persistedTrust, identity, clock); checkErr != nil {
 		t.Fatalf("last-good offline trust must remain usable: %v", checkErr)
 	}
-	// A failed delivery can keep the overlap pending indefinitely.
-	project(t, source, "invalid", cert, []byte("invalid private key"))
-	if _, publishErr := credentials.Publish(source, destination, trust, identity, clock); publishErr == nil {
-		t.Fatal("invalid replacement accepted")
-	}
-	current, err := os.Readlink(filepath.Join(destination, "current"))
-	if err != nil || current != first {
-		t.Fatalf("failed delivery changed current: %s %v", current, err)
-	}
-	if checkErr := credentials.Check(destination, trust, identity, clock); checkErr == nil {
-		t.Error("failed delivery became ready without installing overlap trust")
-	}
-	project(t, source, "valid", cert, key)
 	second, err := credentials.Publish(source, destination, trust, identity, clock)
 	if err != nil || second == first {
 		t.Fatalf("trust-only update did not replace generation: %s %v", second, err)

@@ -174,9 +174,8 @@ func TestAPIServerDefaulting(t *testing.T) {
 			t.Fatal("NUMA boundary requests changed stored config")
 		}
 	})
-	snapshot := &yanetv1alpha1.MutexYanetConfigSpec{}
-	r := &YanetReconciler{Client: c, Scheme: scheme, GlobalConfig: snapshot}
-	cr := &YanetConfigReconciler{Client: c, APIReader: apiClient, Scheme: scheme, GlobalConfig: snapshot}
+	r := &YanetReconciler{Client: c}
+	cr := &YanetConfigReconciler{Client: c, APIReader: apiClient, Scheme: scheme}
 	reconcileConfig := func(t *testing.T) {
 		t.Helper()
 		if _, err := cr.Reconcile(testContext, ctrl.Request{}); err != nil {
@@ -284,9 +283,9 @@ func TestAPIServerDefaulting(t *testing.T) {
 		}
 	})
 	t.Run("no-throttle", func(t *testing.T) {
-		snapshot.Lock.Lock()
-		snapshot.Config.UpdateWindow = 3600
-		snapshot.Lock.Unlock()
+		spec := getConfigSpec(t, apiClient)
+		spec.UpdateWindow = 3600
+		setConfig(t, apiClient, spec)
 		r.lock.Lock()
 		r.lastUpdateTS, r.lastUpdateHost = time.Now(), "another-node"
 		r.lock.Unlock()
@@ -295,9 +294,8 @@ func TestAPIServerDefaulting(t *testing.T) {
 			t.Errorf("no-op throttled: %+v, %v", result, err)
 		}
 		checkSynced(t)
-		snapshot.Lock.Lock()
-		snapshot.Config.UpdateWindow = 0
-		snapshot.Lock.Unlock()
+		spec.UpdateWindow = 0
+		setConfig(t, apiClient, spec)
 	})
 	t.Run("service-cache-miss-after-create", func(t *testing.T) {
 		before := services(t)[0]
@@ -326,9 +324,9 @@ func TestAPIServerDefaulting(t *testing.T) {
 		if c.writes != 0 {
 			t.Errorf("autosync-off persisted %d updates", c.writes)
 		}
-		snapshot.Lock.Lock()
-		snapshot.Config.Components.Controlplane.Image.Tag = "v2"
-		snapshot.Lock.Unlock()
+		spec := getConfigSpec(t, apiClient)
+		spec.Components.Controlplane.Image.Tag = "v2"
+		setConfig(t, apiClient, spec)
 		reconcile(t)
 		checkVersions(t, before)
 		got := &yanetv1alpha1.Yanet{}
@@ -338,9 +336,8 @@ func TestAPIServerDefaulting(t *testing.T) {
 		if len(got.Status.Sync.OutOfSync) != 1 || c.writes != 0 {
 			t.Errorf("report-only real drift: status=%+v writes=%d", got.Status.Sync, c.writes)
 		}
-		snapshot.Lock.Lock()
-		snapshot.Config.Components.Controlplane.Image.Tag = "v1"
-		snapshot.Lock.Unlock()
+		spec.Components.Controlplane.Image.Tag = "v1"
+		setConfig(t, apiClient, spec)
 		if err := c.Get(testContext, client.ObjectKeyFromObject(yanet), yanet); err != nil {
 			t.Fatal(err)
 		}
@@ -351,6 +348,9 @@ func TestAPIServerDefaulting(t *testing.T) {
 		}
 	})
 	t.Run("patch-and-removal", func(t *testing.T) {
+		if err := apiClient.Get(testContext, client.ObjectKeyFromObject(config), config); err != nil {
+			t.Fatal(err)
+		}
 		config.Spec.Patches = []yanetv1alpha1.NamedPatch{{Name: "defaults", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"revisionHistoryLimit":4,"progressDeadlineSeconds":120,"template":{"spec":{"containers":[{"name":"controlplane","image":"cp:v2","resources":{"limits":{"cpu":"1"}}}]}}}}`)}}}
 		config.Spec.BoxTypes[0].Components.Controlplane.Patches = []string{"defaults"}
 		if err := c.Update(testContext, config); err != nil {

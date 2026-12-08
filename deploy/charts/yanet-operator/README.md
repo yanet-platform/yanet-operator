@@ -9,14 +9,15 @@ Requires Kubernetes 1.33+ for named Service target ports on native sidecars.
 ```bash
 helm install yanet-operator \
   oci://ghcr.io/yanet-platform/charts/yanet-operator \
-  --version 4.0.0 \
+  --version 4.2.0 \
   --namespace yanet-system \
   --create-namespace
 ```
 
-Existing managed installations require
-[clean replacement](../../../release-notes/v4.0.0.md#clean-replacement)
-before using operator/chart 4.0.0.
+Managed installations moving from 3.x to 4.x require
+[clean replacement](../../../release-notes/v4.0.0.md#clean-replacement).
+For in-place upgrades from 4.1.x, see the
+[4.2.0 upgrade notes](../../../release-notes/v4.2.0.md#upgrading-from-41x).
 
 ## Configuration
 

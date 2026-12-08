@@ -25,6 +25,9 @@ spec:
     - jsonPath: .spec.autoSync
       name: AutoSync
       type: boolean
+    - jsonPath: .status.version
+      name: Version
+      type: string
     - jsonPath: .status.conditions[?(@.type=="Available")].status
       name: Available
       type: string
@@ -492,6 +495,12 @@ spec:
                       type: string
                     type: array
                 type: object
+              version:
+                description: |-
+                  Version lists the distinct declared image tags of running dataplane
+                  containers, sorted and comma-separated. Several values mean that more
+                  than one tag is running, for example during a rollout or with autoSync disabled.
+                type: string
             type: object
         type: object
         x-kubernetes-validations:

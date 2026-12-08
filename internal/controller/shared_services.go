@@ -161,10 +161,10 @@ func (r *YanetConfigReconciler) reconcileSharedServices(
 		if _, blocked := migrationBlocked[scope]; blocked {
 			continue
 		}
-		if r.sharedServicesStopped() {
-			return nil
-		}
 		if err := r.applySharedService(ctx, desired[key]); err != nil {
+			if errors.Is(err, errGlobalStop) {
+				return err
+			}
 			planErrs = append(planErrs, fmt.Errorf("apply shared Service %s/%s: %w", key.namespace, key.name, err))
 			protectedScopes[sharedServiceScope{
 				namespace: key.namespace,
@@ -191,10 +191,10 @@ func (r *YanetConfigReconciler) reconcileSharedServices(
 		if _, keep := desired[key]; keep || protected || ambiguous || !controlledBy(service, &owner) {
 			continue
 		}
-		if r.sharedServicesStopped() {
-			return nil
-		}
 		logger.Info("deleting orphan shared Service", "namespace", service.Namespace, "service", service.Name)
+		if err := checkGlobalStop(ctx, r.Client); err != nil {
+			return errors.Join(append(planErrs, err)...)
+		}
 		if err := r.Client.Delete(ctx, service, client.Preconditions{
 			UID: &service.UID, ResourceVersion: &service.ResourceVersion,
 		}); err != nil && !apierrors.IsNotFound(err) {
@@ -205,7 +205,7 @@ func (r *YanetConfigReconciler) reconcileSharedServices(
 }
 
 // blockedSharedServicePlacementScopes is independent of workload reconciliation:
-// publishing a new snapshot must still allow explicit scale-to-zero to drain it.
+// the placement guard must still allow explicit workload scale-to-zero.
 func blockedSharedServicePlacementScopes(
 	ctx context.Context, reader client.Reader, config *yanetv1alpha1.YanetConfigSpec, scopes map[sharedServiceScope]struct{},
 ) (map[sharedServiceScope]struct{}, []error) {
@@ -274,17 +274,6 @@ func blockedSharedServicePlacementScopes(
 	return blocked, errs
 }
 
-// A newer snapshot can publish stop while an API read or retry is in flight.
-// Recheck before writes without holding the snapshot mutex across API calls.
-func (r *YanetConfigReconciler) sharedServicesStopped() bool {
-	if r.GlobalConfig == nil {
-		return false
-	}
-	r.GlobalConfig.Lock.Lock()
-	defer r.GlobalConfig.Lock.Unlock()
-	return r.GlobalConfig.Config.Stop
-}
-
 func (r *YanetConfigReconciler) applySharedService(
 	ctx context.Context,
 	desired *corev1.Service,
@@ -303,12 +292,12 @@ func (r *YanetConfigReconciler) applySharedService(
 	existing := &corev1.Service{}
 	err := reader.Get(ctx, key, existing)
 	if apierrors.IsNotFound(err) {
-		if r.sharedServicesStopped() {
-			return nil
-		}
 		candidate := desired.DeepCopy()
 		candidate.Spec.SessionAffinity = corev1.ServiceAffinityNone
 		mergeManagedMeta(&candidate.ObjectMeta, &desired.ObjectMeta)
+		if stopErr := checkGlobalStop(ctx, r.Client); stopErr != nil {
+			return stopErr
+		}
 		return r.Client.Create(ctx, candidate)
 	}
 	if err != nil {
@@ -326,8 +315,11 @@ func (r *YanetConfigReconciler) applySharedService(
 			return ownershipErr
 		}
 		candidate, changed := desiredSharedServiceUpdate(fresh, desired)
-		if !changed || r.sharedServicesStopped() {
+		if !changed {
 			return nil
+		}
+		if err := checkGlobalStop(ctx, r.Client); err != nil {
+			return err
 		}
 		return r.Client.Update(ctx, candidate)
 	})

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -69,8 +70,8 @@ func TestReconcile_FirstReconcile_AddsFinalizer(t *testing.T) {
 		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release", AutoSync: &autoSync},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(yanet)}
 	result, reconcileErr := r.Reconcile(testContext, request)
@@ -577,45 +578,65 @@ func TestSetConditionsDegraded_ClearsReady(t *testing.T) {
 // H5: pod aggregation
 // ---------------------------------------------------------------------------
 
-func TestCollectPods_GroupsByPhase(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
+func TestReconcile_ReportsRunningDataplaneTags(t *testing.T) {
+	yanet := reviewYanet()
+	pod := func(name, component, image string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "yanet",
+				Labels: map[string]string{manifests.LabelYanet: "y", manifests.LabelComponent: component},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: component, Image: image},
+				{Name: "exporter", Image: "registry.example:5000/exporter:9.9"},
+			}},
+			Status: corev1.PodStatus{Phase: phase, ContainerStatuses: []corev1.ContainerStatus{
+				{Name: component, Image: image, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				{Name: "exporter", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			}},
+		}
 	}
-	pods := []client.Object{
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "p-running", Namespace: "yanet",
-				Labels: map[string]string{manifests.LabelYanet: "y"},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "p-pending", Namespace: "yanet",
-				Labels: map[string]string{manifests.LabelYanet: "y"},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodPending},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "p-foreign", Namespace: "yanet",
-				Labels: map[string]string{manifests.LabelYanet: "another-yanet"},
-			},
-			Status: corev1.PodStatus{Phase: corev1.PodRunning},
-		},
+	foreign := pod("p-foreign", "dataplane", "registry.example/dp:foreign", corev1.PodRunning)
+	foreign.Labels[manifests.LabelYanet] = "another-yanet"
+	old := pod("p-old", "dataplane", "registry.example:5000/yanet/dp:0.8.0@sha256:0123", corev1.PodRunning)
+	r, _ := makeReconcilerEnv(t,
+		yanet, foreign, old,
+		pod("p-new", "dataplane", "registry.example:5000/yanet/dp:0.8.1", corev1.PodRunning),
+		pod("p-pending", "dataplane", "registry.example/dp:0.9.0", corev1.PodPending),
+		pod("p-controlplane", "controlplane", "registry.example/cp:0.7.0", corev1.PodRunning),
+	)
+	setConfig(t, r.Client, minimalConfig())
+	checkStatus := func(wantVersion string) {
+		t.Helper()
+		if _, err := reviewReconcile(t.Context(), r, yanet); err != nil {
+			t.Fatal(err)
+		}
+		current := &yanetv1alpha1.Yanet{}
+		if err := r.Get(t.Context(), client.ObjectKeyFromObject(yanet), current); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := current.Status.Pods[corev1.PodRunning], []string{"p-controlplane", "p-new", "p-old"}; !slices.Equal(got, want) {
+			t.Errorf("Running bucket: got %v want %v", got, want)
+		}
+		if got := current.Status.Pods[corev1.PodPending]; !slices.Equal(got, []string{"p-pending"}) {
+			t.Errorf("Pending bucket: got %v want [p-pending]", got)
+		}
+		if got := current.Status.Version; got != wantVersion {
+			t.Errorf("version: got %q want %q", got, wantVersion)
+		}
 	}
-	r, _ := makeReconcilerEnv(t, append(pods, yanet)...)
-	out, err := collectPods(context.Background(), r.Client, yanet)
-	if err != nil {
+	checkStatus("0.8.0,0.8.1")
+
+	// The exporter keeps running, so the Pod phase is unchanged even though
+	// the dataplane container is now waiting to restart.
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(old), old); err != nil {
 		t.Fatal(err)
 	}
-
-	if got := out[corev1.PodRunning]; len(got) != 1 || got[0] != "p-running" {
-		t.Errorf("Running bucket: got %v want [p-running]", got)
+	old.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+	if err := r.Status().Update(t.Context(), old); err != nil {
+		t.Fatal(err)
 	}
-	if got := out[corev1.PodPending]; len(got) != 1 || got[0] != "p-pending" {
-		t.Errorf("Pending bucket: got %v want [p-pending]", got)
-	}
+	checkStatus("0.8.1")
 }
 
 // ---------------------------------------------------------------------------
@@ -650,8 +671,8 @@ func TestReconcile_AutoSyncOn_PrunesOrphanDeployment(t *testing.T) {
 		},
 	}
 	orphan.OwnerReferences = []metav1.OwnerReference{yanetOwnerReferenceForTest()}
-	r, snap := makeReconcilerEnv(t, yanet, node, orphan)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node, orphan)
+	setConfig(t, r.Client, minimalConfig())
 
 	reconcileTwice(t, r, yanet)
 
@@ -680,7 +701,7 @@ func TestReconcile_RemovesSidecarDespiteStaleOverride(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
 		Name: "node-1", Labels: map[string]string{"role": "yanet"},
 	}}
-	r, snapshot := makeReconcilerEnv(t, yanet, node)
+	r, _ := makeReconcilerEnv(t, yanet, node)
 	config := minimalConfig()
 	config.Components.Dataplane.Sidecars = []yanetv1alpha1.SidecarSpec{
 		{Name: "bird",
@@ -690,7 +711,7 @@ func TestReconcile_RemovesSidecarDespiteStaleOverride(t *testing.T) {
 	config.BoxTypes[0].Components.Dataplane.Sidecars = map[string]yanetv1alpha1.BoxDataplaneSidecar{
 		"bird": {},
 	}
-	snapshot.Config = config
+	setConfig(t, r.Client, config)
 	reconcileTwice(t, r, yanet)
 
 	getDataplane := func() *appsv1.Deployment {
@@ -719,7 +740,7 @@ func TestReconcile_RemovesSidecarDespiteStaleOverride(t *testing.T) {
 		t.Fatal("initial dataplane Deployment is missing BIRD sidecar")
 	}
 
-	snapshot.Config = minimalConfig()
+	setConfig(t, r.Client, minimalConfig())
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
 		t.Fatalf("reconcile sidecar removal: %v", err)
 	}

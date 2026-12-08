@@ -53,9 +53,10 @@ func TestOperatorPlacementTransitionOldReplicaSet(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			testContext := context.Background()
 			yanet := reviewYanet()
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-			snapshot.Config = colocatedConfig(t)
-			moveMonitorRole(&snapshot.Config, false)
+			r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+			palette := colocatedConfig(t)
+			moveMonitorRole(&palette, false)
+			setConfig(t, r.Client, palette)
 			if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 				t.Fatal(err)
 			}
@@ -78,7 +79,8 @@ func TestOperatorPlacementTransitionOldReplicaSet(t *testing.T) {
 			if err := r.Delete(testContext, old); err != nil {
 				t.Fatal(err)
 			}
-			moveMonitorRole(&snapshot.Config, true)
+			moveMonitorRole(&palette, true)
+			setConfig(t, r.Client, palette)
 			_, err := reviewReconcile(testContext, r, yanet)
 			if mode == "drained" {
 				if err != nil {
@@ -102,9 +104,10 @@ func TestOperatorPlacementTransitionUnboundProducerOnAnotherNode(t *testing.T) {
 			a, b := reviewNode(), reviewNode()
 			b.Name, b.Labels["pool"] = "next-node", "next"
 			a.Labels[corev1.LabelHostname], b.Labels[corev1.LabelHostname] = "shared", "shared"
-			r, snapshot := makeReconcilerEnv(t, y, a, b)
-			snapshot.Config = colocatedConfig(t)
-			moveMonitorRole(&snapshot.Config, false)
+			r, _ := makeReconcilerEnv(t, y, a, b)
+			palette := colocatedConfig(t)
+			moveMonitorRole(&palette, false)
+			setConfig(t, r.Client, palette)
 			if _, err := reviewReconcile(testContext, r, y); err != nil {
 				t.Fatal(err)
 			}
@@ -142,7 +145,8 @@ func TestOperatorPlacementTransitionUnboundProducerOnAnotherNode(t *testing.T) {
 			if err := r.Update(testContext, y); err != nil {
 				t.Fatal(err)
 			}
-			moveMonitorRole(&snapshot.Config, true)
+			moveMonitorRole(&palette, true)
+			setConfig(t, r.Client, palette)
 			_, err := reviewReconcile(testContext, r, y)
 			if strings.HasPrefix(tc.pin, "exact") {
 				if err != nil {
@@ -160,8 +164,8 @@ func TestOperatorPlacementTransitionUnboundProducerOnAnotherNode(t *testing.T) {
 
 func TestOperatorPlacementTransitionListFailure(t *testing.T) {
 	yanet := reviewYanet()
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-	snapshot.Config = colocatedConfig(t)
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+	setConfig(t, r.Client, colocatedConfig(t))
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if _, ok := list.(*appsv1.ReplicaSetList); ok {
 			return errors.New("replicaset read denied")
@@ -212,12 +216,13 @@ func TestOperatorPlacementColocation(t *testing.T) {
 	testContext := context.Background()
 	yanet := reviewYanet()
 	config := &yanetv1alpha1.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: "config", UID: "config-owner"}, Spec: colocatedConfig(t)}
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode(), config)
-	shared := &YanetConfigReconciler{Client: r.Client, Scheme: r.Scheme, GlobalConfig: snapshot}
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode(), config)
+	shared := &YanetConfigReconciler{Client: r.Client}
 	if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 		t.Fatal(err)
 	}
-	before := snapshot.Config.DeepCopy()
+	palette := getConfigSpec(t, r.Client)
+	before := palette.DeepCopy()
 	if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 		t.Fatal(err)
 	}
@@ -276,8 +281,8 @@ func TestOperatorPlacementColocation(t *testing.T) {
 			}
 		}
 	}
-	if !reflect.DeepEqual(before, &snapshot.Config) {
-		t.Fatal("composition mutated the config snapshot")
+	if after := getConfigSpec(t, r.Client); !reflect.DeepEqual(before, &after) {
+		t.Fatal("composition changed the palette")
 	}
 
 	// Disable the role, retaining its Service and port slot. A dataplane patch
@@ -298,8 +303,9 @@ func TestOperatorPlacementColocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Config.Patches = append(snapshot.Config.Patches, yanetv1alpha1.NamedPatch{Name: "resurrect", Patch: runtime.RawExtension{Raw: raw}})
-	snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"resurrect"}
+	palette.Patches = append(palette.Patches, yanetv1alpha1.NamedPatch{Name: "resurrect", Patch: runtime.RawExtension{Raw: raw}})
+	palette.BoxTypes[0].Components.Dataplane.Patches = []string{"resurrect"}
+	setConfig(t, r.Client, palette)
 	if _, err := reviewReconcile(testContext, r, yanet); err == nil {
 		t.Fatal("a patch must not resurrect a disabled sidecar")
 	}
@@ -307,7 +313,8 @@ func TestOperatorPlacementColocation(t *testing.T) {
 	if !reflect.DeepEqual(dataplane.Spec, unchanged.Spec) {
 		t.Fatal("invalid composition partially updated the workload")
 	}
-	snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = nil
+	palette.BoxTypes[0].Components.Dataplane.Patches = nil
+	setConfig(t, r.Client, palette)
 	if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 		t.Fatal(err)
 	}
@@ -334,9 +341,10 @@ func TestOperatorPlacementRejectsUnsafePatches(t *testing.T) {
 	} {
 		t.Run(fragment, func(t *testing.T) {
 			yanet := reviewYanet()
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-			snapshot.Config = colocatedConfig(t)
-			snapshot.Config.Patches[0].Patch.Raw = []byte(fragment)
+			r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+			palette := colocatedConfig(t)
+			palette.Patches[0].Patch.Raw = []byte(fragment)
+			setConfig(t, r.Client, palette)
 			if _, err := reviewReconcile(context.Background(), r, yanet); err == nil {
 				t.Fatal("unsupported colocated operator patch must fail before apply")
 			}
@@ -350,10 +358,11 @@ func TestOperatorPlacementRejectsUnsafePatches(t *testing.T) {
 
 func TestOperatorPlacementRejectsHostNetwork(t *testing.T) {
 	yanet := reviewYanet()
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-	snapshot.Config = colocatedConfig(t)
-	snapshot.Config.Patches = append(snapshot.Config.Patches, yanetv1alpha1.NamedPatch{Name: "host-network", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"template":{"spec":{"hostNetwork":true}}}}`)}})
-	snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"host-network"}
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+	palette := colocatedConfig(t)
+	palette.Patches = append(palette.Patches, yanetv1alpha1.NamedPatch{Name: "host-network", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"template":{"spec":{"hostNetwork":true}}}}`)}})
+	palette.BoxTypes[0].Components.Dataplane.Patches = []string{"host-network"}
+	setConfig(t, r.Client, palette)
 	if _, err := reviewReconcile(context.Background(), r, yanet); err == nil || !strings.Contains(err.Error(), "private") {
 		t.Fatalf("colocation in hostNetwork must fail clearly: %v", err)
 	}
@@ -364,10 +373,11 @@ func TestOperatorPlacementTransitionRequiresDrain(t *testing.T) {
 		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
 			testContext := context.Background()
 			yanet := reviewYanet()
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-			snapshot.Config = colocatedConfig(t)
+			r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+			palette := colocatedConfig(t)
 			setPlacement := func(colocated bool) {
-				moveMonitorRole(&snapshot.Config, colocated)
+				moveMonitorRole(&palette, colocated)
+				setConfig(t, r.Client, palette)
 			}
 			setPlacement(reverse)
 			if _, err := reviewReconcile(testContext, r, yanet); err != nil {

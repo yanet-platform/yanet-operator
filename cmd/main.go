@@ -95,7 +95,7 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -154,22 +154,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Both controllers share the cluster-wide component palette snapshot.
-	GlobalConfig := yanetv1alpha1.MutexYanetConfigSpec{}
 	if err = (&controller.YanetReconciler{
 		Client:             mgr.GetClient(),
-		Scheme:             mgr.GetScheme(),
 		Recorder:           events.NewRecorderFor(mgr, "yanet-controller"),
-		GlobalConfig:       &GlobalConfig,
 		ManageCertificates: manageCertificates,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Yanet")
 		os.Exit(1)
 	}
 	if err = (&controller.YanetConfigReconciler{
-		Client:       mgr.GetClient(),
-		Scheme:       mgr.GetScheme(),
-		GlobalConfig: &GlobalConfig,
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "YanetConfig")
 		os.Exit(1)

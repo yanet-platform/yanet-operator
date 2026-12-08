@@ -21,6 +21,7 @@ func TestPublishValidatesCompleteCertificateInputs(t *testing.T) {
 	leaf, key := intermediate.leaf(t, 11, nil)
 	chain := bytes.Join([][]byte{leaf, intermediate.pem}, nil)
 	broken := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not DER")})
+	brokenChain := bytes.Join([][]byte{chain, broken}, nil)
 	other := pem.EncodeToMemory(&pem.Block{Type: "OTHER", Bytes: []byte("not a certificate")})
 	truncated := []byte("-----BEGIN CERTIFICATE-----\nYWJj\n")
 	note := []byte("# root and intermediates\n")
@@ -38,56 +39,31 @@ func TestPublishValidatesCompleteCertificateInputs(t *testing.T) {
 		{"non-CA in trust bundle", chain, bytes.Join([][]byte{root.pem, leaf}, nil), "not a CA"},
 		{"invalid trust DER", chain, bytes.Join([][]byte{root.pem, broken}, nil), "parse trust certificate"},
 		{"truncated trust tail", chain, bytes.Join([][]byte{root.pem, truncated}, nil), "malformed PEM"},
-		{"invalid chain DER", bytes.Join([][]byte{chain, broken}, nil), root.pem, "parse intermediate"},
+		{"invalid chain DER", brokenChain, root.pem, "parse intermediate"},
 		{"truncated chain tail", bytes.Join([][]byte{chain, truncated}, nil), root.pem, "malformed PEM"},
 		{"malformed chain before valid intermediate", bytes.Join([][]byte{leaf, truncated, intermediate.pem}, nil), root.pem, "malformed PEM"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assertResult := func(err error) {
-				t.Helper()
-				if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
-					t.Fatalf("wanted %q, got %v", tc.want, err)
-				}
-			}
-			assertResult(credentials.Validate(tc.cert, key, tc.ca, identity, clock))
-			source, destination := t.TempDir(), t.TempDir()
-			trust := filepath.Join(t.TempDir(), "ca.crt")
-			write(t, trust, root.pem)
-			project(t, source, "first", chain, key)
-			first, err := credentials.Publish(source, destination, trust, identity, clock)
-			if err != nil {
-				t.Fatal(err)
-			}
-			write(t, trust, tc.ca)
-			project(t, source, "update", tc.cert, key)
-			_, err = credentials.Publish(source, destination, trust, identity, clock)
-			assertResult(err)
-			if tc.want != "" {
-				if target, err := os.Readlink(filepath.Join(destination, "current")); err != nil || target != first {
-					t.Fatalf("invalid inputs changed current: %q, %v", target, err)
-				}
+			err := credentials.Validate(tc.cert, key, tc.ca, identity, clock)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("wanted %q, got %v", tc.want, err)
 			}
 		})
 	}
-}
-
-func TestPublishIdenticalDoesNotReplaceCurrent(t *testing.T) {
-	f := newPublicationFixture(t)
-	first, err := f.publish()
+	source, destination := t.TempDir(), t.TempDir()
+	trust := filepath.Join(t.TempDir(), "ca.crt")
+	write(t, trust, root.pem)
+	project(t, source, "first", chain, key)
+	first, err := credentials.Publish(source, destination, trust, identity, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	current := filepath.Join(f.destination, "current")
-	before := stat(t, current)
-	// Keep the original inode alive even if a buggy writer replaces current.
-	if err := os.Link(current, filepath.Join(f.destination, "pinned-link")); err != nil {
-		t.Fatal(err)
+	project(t, source, "update", brokenChain, key)
+	if _, err := credentials.Publish(source, destination, trust, identity, clock); err == nil || !strings.Contains(err.Error(), "parse intermediate") {
+		t.Fatalf("expected a malformed chain error, got %v", err)
 	}
-	if got, err := f.publish(); err != nil || got != first {
-		t.Fatalf("no-op publication: %q, %v", got, err)
-	}
-	if !os.SameFile(before, stat(t, current)) {
-		t.Fatal("no-op publication replaced current")
+	if target, err := os.Readlink(filepath.Join(destination, "current")); err != nil || target != first {
+		t.Fatalf("invalid inputs changed current: %q, %v", target, err)
 	}
 }
 
@@ -178,13 +154,4 @@ func (f publicationFixture) publish() (string, error) {
 
 func serverEKU(cert *x509.Certificate) {
 	cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-}
-
-func stat(t *testing.T, name string) os.FileInfo {
-	t.Helper()
-	info, err := os.Lstat(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return info
 }

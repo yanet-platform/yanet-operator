@@ -72,7 +72,7 @@ func (r *YanetReconciler) pruneConflictingDeployments(
 			}
 			zero := int32(0)
 			deployment.Spec.Replicas = &zero
-			if err := r.checkGlobalStop(); err != nil {
+			if err := r.checkGlobalStop(ctx); err != nil {
 				return err
 			}
 			if err := r.Update(ctx, deployment); err != nil {
@@ -84,7 +84,7 @@ func (r *YanetReconciler) pruneConflictingDeployments(
 			"deployment", deployment.Name,
 			"node", deploymentClaimNode(deployment),
 		)
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return err
 		}
 		if err := r.Client.Delete(ctx, deployment,
@@ -155,7 +155,7 @@ func (r *YanetReconciler) drainExistingDeployments(ctx context.Context, y *yanet
 		if !controlledByYanet(d, y) || !d.DeletionTimestamp.IsZero() || (d.Spec.Replicas != nil && *d.Spec.Replicas == 0) {
 			continue
 		}
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return err
 		}
 		zero := int32(0)
@@ -252,7 +252,7 @@ func (r *YanetReconciler) pruneOrphans(
 			continue
 		}
 		logger.Info("deleting orphan Deployment", "deployment", d.Name)
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return result, err
 		}
 		deletionRequested = true
@@ -336,7 +336,7 @@ func (r *YanetReconciler) pruneOrphans(
 			continue
 		}
 		logger.Info("deleting orphan ConfigMap", "configmap", c.Name)
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return result, err
 		}
 		if err := r.Client.Delete(ctx, c,
@@ -387,7 +387,7 @@ func (r *YanetReconciler) pruneOrphans(
 			if secrets[certificate.GetName()] || rolloutPending || !certificate.GetDeletionTimestamp().IsZero() {
 				continue
 			}
-			if err := r.checkGlobalStop(); err != nil {
+			if err := r.checkGlobalStop(ctx); err != nil {
 				return result, err
 			}
 			uid, version := certificate.GetUID(), certificate.GetResourceVersion()

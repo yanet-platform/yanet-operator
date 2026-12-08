@@ -27,6 +27,7 @@ import (
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -55,8 +56,8 @@ func testScheme(t *testing.T) *runtime.Scheme {
 }
 
 // makeReconcilerEnv wires a YanetReconciler against a fake client and
-// returns it together with the populated GlobalConfig snapshot.
-func makeReconcilerEnv(t *testing.T, objs ...client.Object) (*YanetReconciler, *yanetv1alpha1.MutexYanetConfigSpec) {
+// returns it together with the underlying client, for tests that intercept calls.
+func makeReconcilerEnv(t *testing.T, objs ...client.Object) (*YanetReconciler, client.WithWatch) {
 	t.Helper()
 	s := testScheme(t)
 	cl := fake.NewClientBuilder().
@@ -65,19 +66,38 @@ func makeReconcilerEnv(t *testing.T, objs ...client.Object) (*YanetReconciler, *
 		// Status subresource so reconciler.Status().Update works.
 		WithStatusSubresource(&yanetv1alpha1.Yanet{}).
 		Build()
+	return &YanetReconciler{Client: cl}, cl
+}
 
-	cfg := &yanetv1alpha1.MutexYanetConfigSpec{}
-	r := &YanetReconciler{
-		Client:       cl,
-		Scheme:       s,
-		GlobalConfig: cfg,
+func getConfigSpec(t *testing.T, reader client.Reader) yanetv1alpha1.YanetConfigSpec {
+	t.Helper()
+	cfg := &yanetv1alpha1.YanetConfig{}
+	if err := reader.Get(t.Context(), client.ObjectKey{Name: yanetv1alpha1.YanetConfigName}, cfg); err != nil {
+		t.Fatalf("get YanetConfig: %v", err)
 	}
-	return r, cfg
+	return cfg.Spec
+}
+
+func setConfig(t *testing.T, c client.Client, spec yanetv1alpha1.YanetConfigSpec) {
+	t.Helper()
+	ctx := t.Context()
+	cfg := &yanetv1alpha1.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: yanetv1alpha1.YanetConfigName}}
+	err := c.Get(ctx, client.ObjectKeyFromObject(cfg), cfg)
+	cfg.Spec = spec
+	switch {
+	case apierrors.IsNotFound(err):
+		err = c.Create(ctx, cfg)
+	case err == nil:
+		err = c.Update(ctx, cfg)
+	}
+	if err != nil {
+		t.Fatalf("seed YanetConfig: %v", err)
+	}
 }
 
 // minimalConfig returns a YanetConfig spec covering the smallest valid
-// shape: cp+dp palette, one boxType wiring both, and one NamedPatch the
-// boxType references for the controlplane.
+// shape for fake-client tests: a cp+dp palette and one boxType wiring both.
+// The placeholder patch is not referenced and must be omitted for admission tests.
 func minimalConfig() yanetv1alpha1.YanetConfigSpec {
 	return yanetv1alpha1.YanetConfigSpec{
 		Components: yanetv1alpha1.ComponentsSpec{
@@ -135,12 +155,13 @@ func TestReconcileConfiguredNumaWithoutNodeMetadata(t *testing.T) {
 				},
 			}
 			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node"}}
-			r, snapshot := makeReconcilerEnv(t, yanet, node)
-			snapshot.Config = minimalConfig()
-			snapshot.Config.Components.Controlplane.Numa = tt.numa
-			snapshot.Config.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{
+			r, _ := makeReconcilerEnv(t, yanet, node)
+			palette := minimalConfig()
+			palette.Components.Controlplane.Numa = tt.numa
+			palette.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{
 				HostPath: "/etc/yanet2", Args: []string{"-c", "/etc/yanet2/controlplane.d/numa{numa}.yaml"},
 			}
+			setConfig(t, r.Client, palette)
 			testContext := context.Background()
 			key := client.ObjectKeyFromObject(yanet)
 			if _, err := r.Reconcile(testContext, ctrl.Request{NamespacedName: key}); err != nil {
@@ -189,9 +210,10 @@ func TestReconcileHugepagesFromNodeAllocatable(t *testing.T) {
 			Allocatable: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("8Gi")},
 		},
 	}
-	reconciler, snapshot := makeReconcilerEnv(t, installation, node)
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Components.Dataplane.Hugepages = &yanetv1alpha1.Hugepages{Size: "2Mi"}
+	reconciler, _ := makeReconcilerEnv(t, installation, node)
+	palette := minimalConfig()
+	palette.Components.Dataplane.Hugepages = &yanetv1alpha1.Hugepages{Size: "2Mi"}
+	setConfig(t, reconciler.Client, palette)
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(installation)}
 	for _, wanted := range []string{"8Gi", "12Gi"} {
 		node.Status.Allocatable["hugepages-2Mi"] = resource.MustParse(wanted)
@@ -216,7 +238,7 @@ func TestReconcileHugepagesFromNodeAllocatable(t *testing.T) {
 				t.Fatalf("%s hugepages = %s, want allocatable %s, not capacity 16Gi", kind, got.String(), wanted)
 			}
 		}
-		if snapshot.Config.Components.Dataplane.Hugepages.Count != 0 {
+		if after := getConfigSpec(t, reconciler.Client); after.Components.Dataplane.Hugepages.Count != 0 {
 			t.Fatal("reconcile published a node-specific count into shared configuration")
 		}
 	}
@@ -255,10 +277,11 @@ func TestReconcileMissingAutomaticHugepagesPreventsWorkloadWrites(t *testing.T) 
 		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release", AutoSync: helpers.PtrTrue()},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker"}}
-	reconciler, snapshot := makeReconcilerEnv(t, installation, node)
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Components.Dataplane.Hugepages = &yanetv1alpha1.Hugepages{Size: "2Mi"}
-	snapshot.Config.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: {}"}
+	reconciler, _ := makeReconcilerEnv(t, installation, node)
+	palette := minimalConfig()
+	palette.Components.Dataplane.Hugepages = &yanetv1alpha1.Hugepages{Size: "2Mi"}
+	palette.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: {}"}
+	setConfig(t, reconciler.Client, palette)
 	ctx := context.Background()
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(installation)})
 	if err == nil || !strings.Contains(err.Error(), "no allocatable hugepages-2Mi") {
@@ -304,8 +327,8 @@ func TestReconcile_ServicePlanCollisionFailsBeforeApplyAndClearsReady(t *testing
 		}}},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"role": "yanet"}}}
-	r, snapshot := makeReconcilerEnv(t, yanet, node)
-	snapshot.Config = serviceCollisionConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, serviceCollisionConfig())
 
 	result, err := r.reconcileYanet(context.Background(), yanet)
 	if err == nil || !strings.Contains(err.Error(), "conflicting Service plans") {
@@ -360,8 +383,8 @@ func TestReconcile_RevalidatesComponentOverrides(t *testing.T) {
 			},
 		},
 	}
-	r, snapshot := makeReconcilerEnv(t, yanet)
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig())
 
 	result, err := r.reconcileYanet(context.Background(), yanet)
 	if err != nil || result.RequeueAfter == 0 {
@@ -401,12 +424,13 @@ func TestReconcile_InvalidPatchFailsBeforeApply(t *testing.T) {
 		},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"role": "yanet"}}}
-	r, snapshot := makeReconcilerEnv(t, yanet, node)
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Patches = []yanetv1alpha1.NamedPatch{{
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	palette := minimalConfig()
+	palette.Patches = []yanetv1alpha1.NamedPatch{{
 		Name: "invalid", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"replicas":"not-an-integer"}}`)},
 	}}
-	snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"invalid"}
+	palette.BoxTypes[0].Components.Dataplane.Patches = []string{"invalid"}
+	setConfig(t, r.Client, palette)
 
 	_, err := r.reconcileYanet(context.Background(), yanet)
 	if err == nil || !strings.Contains(err.Error(), "decode merged Deployment") {
@@ -432,15 +456,16 @@ func TestReconcile_CrossListContainerNameCollisionFailsBeforeApply(t *testing.T)
 		},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"role": "yanet"}}}
-	r, snapshot := makeReconcilerEnv(t, yanet, node)
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Components.Dataplane.Sidecars = []yanetv1alpha1.SidecarSpec{
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	palette := minimalConfig()
+	palette.Components.Dataplane.Sidecars = []yanetv1alpha1.SidecarSpec{
 		{Name: "bird",
 			Image: yanetv1alpha1.ImageRef{Name: "bird", Tag: "v1"},
 		},
 	}
-	snapshot.Config.BoxTypes[0].Components.Dataplane.Sidecars = map[string]yanetv1alpha1.BoxDataplaneSidecar{"bird": {}}
-	component, resolveErr := helpers.ResolveBoxComponent(&snapshot.Config, &yanet.Spec, helpers.KindDataplane, "")
+	palette.BoxTypes[0].Components.Dataplane.Sidecars = map[string]yanetv1alpha1.BoxDataplaneSidecar{"bird": {}}
+	setConfig(t, r.Client, palette)
+	component, resolveErr := helpers.ResolveBoxComponent(&palette, &yanet.Spec, helpers.KindDataplane, "")
 	if resolveErr != nil {
 		t.Fatal(resolveErr)
 	}
@@ -449,12 +474,13 @@ func TestReconcile_CrossListContainerNameCollisionFailsBeforeApply(t *testing.T)
 		t.Fatal(renderErr)
 	}
 	containerName := rendered[0].Spec.Template.Spec.InitContainers[0].Name
-	snapshot.Config.Patches = []yanetv1alpha1.NamedPatch{{
+	palette.Patches = []yanetv1alpha1.NamedPatch{{
 		Name: "regular-bird", Patch: runtime.RawExtension{Raw: []byte(
 			`{"spec":{"template":{"spec":{"containers":[{"name":"` + containerName + `","image":"bird:v1"}]}}}}`,
 		)},
 	}}
-	snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"regular-bird"}
+	palette.BoxTypes[0].Components.Dataplane.Patches = []string{"regular-bird"}
+	setConfig(t, r.Client, palette)
 
 	_, err := r.reconcileYanet(context.Background(), yanet)
 	if err == nil || !strings.Contains(err.Error(), "declare sidecars") {
@@ -480,20 +506,21 @@ func TestReconcile_StandaloneHostNetworkFailsBeforeApply(t *testing.T) {
 		},
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"role": "yanet"}}}
-	r, snapshot := makeReconcilerEnv(t, yanet, node)
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Components.Operators = []yanetv1alpha1.OperatorSpec{{
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	palette := minimalConfig()
+	palette.Components.Operators = []yanetv1alpha1.OperatorSpec{{
 		Name: "route",
 		Containers: []yanetv1alpha1.OperatorContainer{{
 			Name: "route", Image: yanetv1alpha1.ImageRef{Name: "route", Tag: "v1"},
 		}},
 	}}
-	snapshot.Config.Patches = []yanetv1alpha1.NamedPatch{{
+	palette.Patches = []yanetv1alpha1.NamedPatch{{
 		Name: "host-network", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"template":{"spec":{"hostNetwork":true}}}}`)},
 	}}
-	snapshot.Config.BoxTypes[0].Operators = map[string]yanetv1alpha1.BoxOperator{
+	palette.BoxTypes[0].Operators = map[string]yanetv1alpha1.BoxOperator{
 		"route": {Patches: []string{"host-network"}},
 	}
+	setConfig(t, r.Client, palette)
 
 	_, err := r.reconcileYanet(context.Background(), yanet)
 	if err == nil || !strings.Contains(err.Error(), "hostNetwork is unsupported") {
@@ -535,8 +562,8 @@ func TestReconcile_Disabled_ScalesToZero(t *testing.T) {
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 
 	// First reconcile installs the finalizer.
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
@@ -565,52 +592,7 @@ func TestReconcile_Disabled_ScalesToZero(t *testing.T) {
 	}
 }
 
-func TestReconcile_NoSnapshot_Requeues(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
-	}
-	r, _ := makeReconcilerEnv(t, yanet) // empty snapshot
-	// First reconcile installs the finalizer.
-	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
-		t.Fatalf("finalizer install: %v", err)
-	}
-	// Re-fetch to pick up the finalizer added by the first call,
-	// then exercise the snapshot branch.
-	if err := r.Client.Get(context.Background(), types.NamespacedName{Name: "y", Namespace: "yanet"}, yanet); err != nil {
-		t.Fatalf("re-get: %v", err)
-	}
-	res, err := r.reconcileYanet(context.Background(), yanet)
-	if err != nil {
-		t.Errorf("missing snapshot must not error: %v", err)
-	}
-	if res.RequeueAfter == 0 {
-		t.Errorf("missing snapshot must requeue: %+v", res)
-	}
-}
-
-func TestReconcile_GlobalStop(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
-	}
-	r, snap := makeReconcilerEnv(t, yanet)
-	snap.Config = minimalConfig()
-	snap.Config.Stop = true
-	res, err := r.reconcileYanet(context.Background(), yanet)
-	if err != nil || res != (ctrl.Result{}) {
-		t.Errorf("global stop must short-circuit: %+v %v", res, err)
-	}
-	got := &yanetv1alpha1.Yanet{}
-	if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(yanet), got); err != nil {
-		t.Fatalf("get Yanet: %v", err)
-	}
-	if controllerutil.ContainsFinalizer(got, yanetFinalizer) {
-		t.Fatal("global stop must not install a finalizer")
-	}
-}
-
-func TestReconcile_GlobalStopLoadedFromAPIBeforeSnapshot(t *testing.T) {
+func TestReconcile_GlobalStopOnFirstReconcile(t *testing.T) {
 	yanet := &yanetv1alpha1.Yanet{
 		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
 		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
@@ -624,14 +606,14 @@ func TestReconcile_GlobalStopLoadedFromAPIBeforeSnapshot(t *testing.T) {
 
 	res, err := r.reconcileYanet(context.Background(), yanet)
 	if err != nil || res != (ctrl.Result{}) {
-		t.Fatalf("persisted global stop must short-circuit before snapshot startup: %+v %v", res, err)
+		t.Fatalf("persisted global stop must short-circuit on the first reconcile: %+v %v", res, err)
 	}
 	got := &yanetv1alpha1.Yanet{}
 	if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(yanet), got); err != nil {
 		t.Fatalf("get Yanet: %v", err)
 	}
 	if controllerutil.ContainsFinalizer(got, yanetFinalizer) {
-		t.Fatal("persisted global stop must prevent finalizer installation before snapshot startup")
+		t.Fatal("persisted global stop must prevent finalizer installation on startup")
 	}
 }
 
@@ -643,8 +625,8 @@ func TestReconcile_NoMatchingNodes_StatusEmpty(t *testing.T) {
 			NodeSelector: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig())
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
 		t.Fatalf("finalizer install: %v", err)
 	}
@@ -678,11 +660,11 @@ func TestReconcile_AutoSyncOff_OutOfSync(t *testing.T) {
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 
 	// First reconcile installs the finalizer; second one runs
-	// the actual reconciliation against the populated snapshot.
+	// the actual reconciliation against the populated palette.
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
 		t.Fatalf("finalizer install: %v", err)
 	}
@@ -725,8 +707,8 @@ func TestReconcile_AutoSyncOn_CreatesDeploymentsAndReportsSharedServices(t *test
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 
 	// First reconcile installs the finalizer.
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
@@ -777,8 +759,8 @@ func TestReconcile_CordonedNodeRemainsSelected(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"role": "yanet"}},
 		Spec:       corev1.NodeSpec{Unschedulable: true},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(yanet)}
 	if _, err := r.Reconcile(context.Background(), request); err != nil {
 		t.Fatalf("finalizer install: %v", err)
@@ -848,8 +830,8 @@ func TestReconcile_AutoSyncOff_PreservesHandEditsOnExistingResources(t *testing.
 			Labels: map[string]string{"role": "yanet"},
 		},
 	}
-	r, snap := makeReconcilerEnv(t, yanet, node)
-	snap.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, node)
+	setConfig(t, r.Client, minimalConfig())
 	testContext := context.Background()
 
 	// Phase 1: autoSync=true creates the resources from scratch.

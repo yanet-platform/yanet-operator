@@ -17,56 +17,56 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"testing"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func TestMapConfigToYanetsRefreshesSnapshotBeforeEnqueue(t *testing.T) {
+func TestInstallationReconcilesAfterPaletteChange(t *testing.T) {
 	cfg := &yanetv1alpha1.YanetConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: yanetv1alpha1.YanetConfigName},
 		Spec:       minimalConfig(),
 	}
-	cfg.Spec.UpdateWindow = 17
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
+	cfg.Spec.BoxTypes[0].Name = "previous"
+	yanet := reviewYanet()
+	r, _ := makeReconcilerEnv(t, cfg, yanet, reviewNode())
+	if result, err := reviewReconcile(t.Context(), r, yanet); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("installation should wait for its box type: %+v, %v", result, err)
 	}
-	r, snapshot := makeReconcilerEnv(t, cfg, yanet)
-	snapshot.Config.UpdateWindow = 3
-
-	requests := r.mapConfigToYanets(context.Background(), cfg)
-
-	if len(requests) != 1 || requests[0].Name != yanet.Name || requests[0].Namespace != yanet.Namespace {
+	setConfig(t, r.Client, minimalConfig())
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(cfg), cfg); err != nil {
+		t.Fatal(err)
+	}
+	requests := r.mapConfigToYanets(t.Context(), cfg)
+	if len(requests) != 1 || requests[0].NamespacedName != client.ObjectKeyFromObject(yanet) {
 		t.Fatalf("unexpected requests: %+v", requests)
 	}
-	if snapshot.Config.UpdateWindow != cfg.Spec.UpdateWindow {
-		t.Fatalf("snapshot was not refreshed before enqueue: got %d want %d",
-			snapshot.Config.UpdateWindow, cfg.Spec.UpdateWindow)
+	if result, err := r.Reconcile(t.Context(), requests[0]); err != nil || result.RequeueAfter != 0 {
+		t.Fatalf("installation should reconcile with the new box type: %+v, %v", result, err)
 	}
 }
 
-func TestMapConfigToYanetsClearsSnapshotAfterDelete(t *testing.T) {
+func TestInstallationWaitsAfterStoppedPaletteIsDeleted(t *testing.T) {
 	cfg := &yanetv1alpha1.YanetConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: yanetv1alpha1.YanetConfigName},
 		Spec:       minimalConfig(),
 	}
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
+	cfg.Spec.Stop = true
+	yanet := reviewYanet()
+	r, _ := makeReconcilerEnv(t, cfg, yanet)
+	if result, err := reviewReconcile(t.Context(), r, yanet); err != nil || result.RequeueAfter != 0 {
+		t.Fatalf("installation should be paused without requeue: %+v, %v", result, err)
 	}
-	r, snapshot := makeReconcilerEnv(t, cfg, yanet)
-	snapshot.Config = minimalConfig()
-	if err := r.Client.Delete(context.Background(), cfg); err != nil {
+	if err := r.Delete(t.Context(), cfg); err != nil {
 		t.Fatalf("delete config: %v", err)
 	}
-
-	requests := r.mapConfigToYanets(context.Background(), cfg)
-
-	if len(requests) != 1 {
-		t.Fatalf("config deletion must enqueue Yanet resources, got %+v", requests)
+	requests := r.mapConfigToYanets(t.Context(), cfg)
+	if len(requests) != 1 || requests[0].NamespacedName != client.ObjectKeyFromObject(yanet) {
+		t.Fatalf("config deletion must enqueue the installation, got %+v", requests)
 	}
-	if len(snapshot.Config.BoxTypes) != 0 {
-		t.Fatalf("snapshot was not cleared after config deletion: %+v", snapshot.Config.BoxTypes)
+	if result, err := r.Reconcile(t.Context(), requests[0]); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("installation should wait for a new config: %+v, %v", result, err)
 	}
 }

@@ -33,7 +33,7 @@ After release publication, install into a cluster with the new CRDs:
 ```bash
 helm install yanet-operator \
   oci://ghcr.io/yanet-platform/charts/yanet-operator \
-  --version 4.0.0 \
+  --version 4.2.0 \
   --namespace yanet-system \
   --create-namespace
 ```

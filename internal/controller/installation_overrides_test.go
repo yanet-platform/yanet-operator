@@ -23,12 +23,13 @@ func TestReconcileInstallationOverridesAfterPatches(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}, Status: corev1.NodeStatus{
 		Allocatable: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("8Gi")},
 	}}
-	r, snapshot := makeReconcilerEnv(t, y, node)
-	snapshot.Config = minimalConfig()
-	snapshot.Config.Images.Tag = "v1"
-	snapshot.Config.Components.Dataplane.Hugepages = &api.Hugepages{Size: "1Gi", Count: 4}
-	snapshot.Config.Patches = []api.NamedPatch{{Name: "standby", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"replicas":0,"template":{"spec":{"containers":[{"name":"dataplane","image":"patched:old","resources":{"requests":{"hugepages-1Gi":"4Gi"},"limits":{"hugepages-1Gi":"4Gi"}}}]}}}}`)}}}
-	snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"standby"}
+	r, _ := makeReconcilerEnv(t, y, node)
+	palette := minimalConfig()
+	palette.Images.Tag = "v1"
+	palette.Components.Dataplane.Hugepages = &api.Hugepages{Size: "1Gi", Count: 4}
+	palette.Patches = []api.NamedPatch{{Name: "standby", Patch: runtime.RawExtension{Raw: []byte(`{"spec":{"replicas":0,"template":{"spec":{"containers":[{"name":"dataplane","image":"patched:old","resources":{"requests":{"hugepages-1Gi":"4Gi"},"limits":{"hugepages-1Gi":"4Gi"}}}]}}}}`)}}}
+	palette.BoxTypes[0].Components.Dataplane.Patches = []string{"standby"}
+	setConfig(t, r.Client, palette)
 	reconcileAndRead(t, r, y)
 	controlplane := transitionDeployment(t, r, string(helpers.KindControlplane))
 	if got := controlplane.Spec.Template.Spec.Containers[0].Image; got != "cp:shared-candidate" {
@@ -54,7 +55,7 @@ func TestReconcileInstallationOverridesAfterPatches(t *testing.T) {
 			t.Fatalf("installation disable lost for %s", d.Name)
 		}
 	}
-	if snapshot.Config.Components.Dataplane.Hugepages.Count != 4 {
+	if after := getConfigSpec(t, r.Client); after.Components.Dataplane.Hugepages.Count != 4 {
 		t.Fatal("reconcile mutated shared hugepages")
 	}
 	if deployment.Labels[manifests.LabelNode] != node.Name {

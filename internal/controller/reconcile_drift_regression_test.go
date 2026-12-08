@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -47,13 +48,60 @@ func reviewDeployments(t *testing.T, r *YanetReconciler) []appsv1.Deployment {
 	return list.Items
 }
 
+func TestReconcileDeploymentMetadataFollowsPaletteAndPreservesForeignKeys(t *testing.T) {
+	y := reviewInstallation("metadata", "metadata-node")
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "metadata-node", Labels: y.Spec.NodeSelector}}
+	r, _ := makeReconcilerEnv(t, y, node)
+	palette := minimalConfig()
+	palette.Patches = []yanetv1alpha1.NamedPatch{{Name: "metadata", Patch: runtime.RawExtension{
+		Raw: []byte(`{"metadata":{"labels":{"example.com/retract":"yes","example.com/keep":"before"},"annotations":{"example.com/palette":"yes"}}}`),
+	}}}
+	palette.BoxTypes[0].Components.Controlplane.Patches = []string{"metadata"}
+	setConfig(t, r.Client, palette)
+	reconcileAndRead(t, r, y)
+
+	list := &appsv1.DeploymentList{}
+	if err := r.List(t.Context(), list, client.InNamespace(y.Namespace), client.MatchingLabels{manifests.LabelComponent: "controlplane"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 {
+		t.Fatalf("expected one controlplane Deployment, got %d", len(list.Items))
+	}
+	dep := &list.Items[0]
+	if dep.Labels["example.com/retract"] != "yes" || dep.Labels["example.com/keep"] != "before" || dep.Annotations["example.com/palette"] != "yes" {
+		t.Fatalf("palette metadata missing: labels=%v annotations=%v", dep.Labels, dep.Annotations)
+	}
+	dep.Labels["example.com/foreign"] = "label"
+	dep.Annotations["example.com/foreign"] = "annotation"
+	if err := r.Update(t.Context(), dep); err != nil {
+		t.Fatal(err)
+	}
+
+	palette.Patches[0].Patch.Raw = []byte(`{"metadata":{"labels":{"example.com/keep":"after"}}}`)
+	setConfig(t, r.Client, palette)
+	reconcileAndRead(t, r, y)
+	got := &appsv1.Deployment{}
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(dep), got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Labels["example.com/retract"]; ok {
+		t.Errorf("retracted palette label survived: %v", got.Labels)
+	}
+	if _, ok := got.Annotations["example.com/palette"]; ok {
+		t.Errorf("retracted palette annotation survived: %v", got.Annotations)
+	}
+	if got.Labels["example.com/keep"] != "after" || got.Labels["example.com/foreign"] != "label" || got.Annotations["example.com/foreign"] != "annotation" {
+		t.Errorf("expected updated palette label and preserved foreign metadata, got labels=%v annotations=%v", got.Labels, got.Annotations)
+	}
+}
+
 func TestReconcileReviewSelectorSwapReleasesFormerNodes(t *testing.T) {
 	testCtx := context.Background()
 	a, b := reviewInstallation("a", "node-1"), reviewInstallation("b", "node-2")
 	n1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: a.Spec.NodeSelector}}
 	n2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2", Labels: b.Spec.NodeSelector}}
-	r, cfg := makeReconcilerEnv(t, a, b, n1, n2)
-	cfg.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, a, b, n1, n2)
+	setConfig(t, r.Client, minimalConfig())
 	reconcileAndRead(t, r, a)
 	reconcileAndRead(t, r, b)
 	deps := reviewDeployments(t, r)
@@ -119,8 +167,9 @@ func TestReconcileReviewDisabledConflictDrainsOwnedWorkloads(t *testing.T) {
 			a, b := reviewInstallation("a", "node-1"), reviewInstallation("b", "node-2")
 			n1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: a.Spec.NodeSelector}}
 			n2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2", Labels: b.Spec.NodeSelector}}
-			r, cfg := makeReconcilerEnv(t, a, b, n1, n2)
-			cfg.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, a, b, n1, n2)
+			palette := minimalConfig()
+			setConfig(t, r.Client, palette)
 			reconcileAndRead(t, r, a)
 			reconcileAndRead(t, r, b)
 			before := reviewDeployments(t, r)
@@ -132,7 +181,8 @@ func TestReconcileReviewDisabledConflictDrainsOwnedWorkloads(t *testing.T) {
 			if mode == "report-only" {
 				a.Spec.AutoSync = &disabled
 			}
-			cfg.Config.Stop = mode == "stop"
+			palette.Stop = mode == "stop"
+			setConfig(t, r.Client, palette)
 			if err := r.Update(testCtx, a); err != nil {
 				t.Fatal(err)
 			}
@@ -161,8 +211,8 @@ func TestReconcileReviewRetainedOrphansReportDrift(t *testing.T) {
 	testCtx := context.Background()
 	y := reviewInstallation("orphan-review", "node-1")
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}}
-	r, cfg := makeReconcilerEnv(t, y, n)
-	cfg.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, y, n)
+	setConfig(t, r.Client, minimalConfig())
 	reconcileAndRead(t, r, y)
 	before := reviewDeployments(t, r)
 	if len(before) != 2 {
@@ -226,7 +276,7 @@ func TestReconcileReviewInlineConfigDrift(t *testing.T) {
 			testCtx := context.Background()
 			y := reviewInstallation("inline-review", "node-1")
 			n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}}
-			r, cfg := makeReconcilerEnv(t, y, n)
+			r, _ := makeReconcilerEnv(t, y, n)
 			// Model the API-assigned identity missing from the fake client's Create.
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Create: func(requestCtx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -236,8 +286,9 @@ func TestReconcileReviewInlineConfigDrift(t *testing.T) {
 					return c.Create(requestCtx, obj, opts...)
 				},
 			})
-			cfg.Config = minimalConfig()
-			cfg.Config.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+			palette := minimalConfig()
+			palette.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+			setConfig(t, r.Client, palette)
 			reconcileAndRead(t, r, y)
 			cms := &corev1.ConfigMapList{}
 			if err := r.List(testCtx, cms); err != nil {
@@ -311,9 +362,10 @@ func TestReconcileReviewRetainedConfigMapReportsDrift(t *testing.T) {
 	testCtx := context.Background()
 	y := reviewInstallation("config-orphan-review", "node-1")
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}}
-	r, cfg := makeReconcilerEnv(t, y, n)
-	cfg.Config = minimalConfig()
-	cfg.Config.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+	r, _ := makeReconcilerEnv(t, y, n)
+	palette := minimalConfig()
+	palette.Components.Controlplane.Config = &yanetv1alpha1.ConfigSource{Inline: "logging: info"}
+	setConfig(t, r.Client, palette)
 	reconcileAndRead(t, r, y)
 	cms := &corev1.ConfigMapList{}
 	if err := r.List(testCtx, cms); err != nil {

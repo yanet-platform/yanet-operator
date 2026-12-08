@@ -11,6 +11,12 @@ import (
 	"strings"
 	"testing"
 
+	"time"
+
+	api "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/credentials"
+	"github.com/yanet-platform/yanet-operator/internal/helpers"
+	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	"golang.org/x/crypto/ssh"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -19,15 +25,10 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-
-	api "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/helpers"
-	"github.com/yanet-platform/yanet-operator/internal/manifests"
 )
 
 func TestOnlinePolicyWriterWaitsForOwnedProjection(t *testing.T) {
 	r, y, node := certificateEnvironment(t)
-	publishCertificateConfig(t, r)
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Namespace: y.Namespace, Name: manifests.PolicyConfigMapName(string(y.UID), string(node.UID)),
 	}}
@@ -50,15 +51,14 @@ func TestOnlinePolicyWriterWaitsForOwnedProjection(t *testing.T) {
 
 func TestOnlinePolicyDisabledDrainPreservesConsumerTemplate(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	cfg := &r.GlobalConfig.Config
-	publishCertificateConfig(t, r)
+	cfg := getConfigSpec(t, r.Client)
 	convergeOnlinePolicy(t, r, y)
 	before := certificateWorkload(t, r, "controlplane")
 	if len(manifests.OnlinePolicyTargets(before)) != 1 {
 		t.Fatal("expected the running gateway to have a managed policy mount")
 	}
 	cfg.Certificates = nil
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	y.Spec.Enabled = helpers.PtrFalse()
 	y.Generation++
 	if err := r.Update(t.Context(), y); err != nil {
@@ -99,7 +99,6 @@ func TestOnlinePolicyUnavailableSSHDoesNotBlockNodeRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	sshTrust := createReviewSSHTrust(t, r, y)
-	publishCertificateConfig(t, r)
 	convergeOnlinePolicy(t, r, y)
 	gw := certificateWorkload(t, r, "controlplane")
 	if err := r.Delete(t.Context(), sshTrust); err != nil {
@@ -134,20 +133,22 @@ func createReviewSSHTrust(t *testing.T, r *YanetReconciler, y *api.Yanet) *corev
 	if err := r.Create(t.Context(), cm); err != nil {
 		t.Fatal(err)
 	}
-	r.GlobalConfig.Config.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{
+	cfg := getConfigSpec(t, r.Client)
+	cfg.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{
 		LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}, Key: "ssh-ca.pub",
 	}
+	publishCertificateConfig(t, r, cfg)
 	return cm
 }
 
 func TestOnlinePolicyDeliveryNameReservedForSidecars(t *testing.T) {
 	r, _, _ := certificateEnvironment(t)
-	cfg := &r.GlobalConfig.Config
+	cfg := getConfigSpec(t, r.Client)
 	cfg.Patches = nil
 	cfg.Components.Dataplane.Sidecars = []api.SidecarSpec{{Name: "policy-delivery", Image: api.ImageRef{Name: "demo", Tag: "v1"}}}
 	cfg.BoxTypes[0].Components.Dataplane.Sidecars = map[string]api.BoxDataplaneSidecar{"policy-delivery": {}}
 	validator := &api.YanetConfigCustomValidator{}
-	_, err := validator.ValidateCreate(t.Context(), &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: *cfg})
+	_, err := validator.ValidateCreate(t.Context(), &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: cfg})
 	if err == nil || !strings.Contains(err.Error(), "policy-delivery") || !strings.Contains(err.Error(), "reserved") {
 		t.Fatalf("expected reserved name rejection: %v", err)
 	}
@@ -155,13 +156,14 @@ func TestOnlinePolicyDeliveryNameReservedForSidecars(t *testing.T) {
 
 func TestOnlinePolicyCredentialMountCannotShadowPolicy(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	certs := r.GlobalConfig.Config.Certificates
+	cfg := getConfigSpec(t, r.Client)
+	certs := cfg.Certificates
 	certs.Profiles = append(certs.Profiles, api.CertificateProfile{
 		Name: "client", Component: "controlplane", Container: "controlplane",
 		MountPath: "/var/lib/yanet2/gateway-policy/current", Usage: "client",
 	})
 	for i := 0; i < 2; i++ {
-		publishCertificateConfig(t, r)
+		publishCertificateConfig(t, r, cfg)
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)}); err == nil ||
 			!strings.Contains(err.Error(), "policy mount") {
 			t.Errorf("profile order %q did not consistently reject policy mount overlap: %v", certs.Profiles[0].Name, err)
@@ -172,7 +174,6 @@ func TestOnlinePolicyCredentialMountCannotShadowPolicy(t *testing.T) {
 
 func TestOnlinePolicyExclusivityUsesLiveNodeLabels(t *testing.T) {
 	r, y, node := certificateEnvironment(t)
-	publishCertificateConfig(t, r)
 	y.Spec.NodeSelector = map[string]string{"rack": "selected"}
 	y.Generation++
 	if err := r.Update(t.Context(), y); err != nil {
@@ -219,7 +220,7 @@ func TestOnlinePolicyExclusivityUsesLiveNodeLabels(t *testing.T) {
 
 func TestOnlinePolicyServerToggleKeepsExistingGatewaySpec(t *testing.T) {
 	r, y, node := certificateEnvironment(t)
-	cfg := &r.GlobalConfig.Config
+	cfg := getConfigSpec(t, r.Client)
 	cfg.Components.Operators = []api.OperatorSpec{{Name: "peer", Containers: []api.OperatorContainer{
 		{Name: "peer", Image: api.ImageRef{Name: "peer", Tag: "v1"}},
 	}}}
@@ -230,7 +231,7 @@ func TestOnlinePolicyServerToggleKeepsExistingGatewaySpec(t *testing.T) {
 		api.CertificateProfile{Name: "peer-client", Component: "peer", Container: "peer",
 			MountPath: "/etc/yanet2/pki/peer-client", Usage: "client", GatewayPermissions: []string{"/example.v1.Service/Read"}},
 	)
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	convergeOnlinePolicy(t, r, y)
 	before := certificateWorkload(t, r, "controlplane")
 	writer := certificateWorkload(t, r, manifests.PolicyDeliveryComponent)
@@ -269,8 +270,7 @@ func TestOnlinePolicyPauseKeepsProjection(t *testing.T) {
 	for _, mode := range []string{"stop", "report-only", "disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			r, y, node := certificateEnvironment(t)
-			cfg := &r.GlobalConfig.Config
-			publishCertificateConfig(t, r)
+			cfg := getConfigSpec(t, r.Client)
 			convergeOnlinePolicy(t, r, y)
 			projection, _ := readPolicyConfigMap(t, r, y, node)
 			writer := certificateWorkload(t, r, manifests.PolicyDeliveryComponent)
@@ -291,7 +291,7 @@ func TestOnlinePolicyPauseKeepsProjection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			publishCertificateConfig(t, r)
+			publishCertificateConfig(t, r, cfg)
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(y)})
 			if err != nil {
 				t.Fatal(err)
@@ -323,8 +323,7 @@ func TestOnlinePolicyProjectsExactSSHBinaryDataAndRemoval(t *testing.T) {
 	if err := r.Update(t.Context(), source); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &r.GlobalConfig.Config
-	publishCertificateConfig(t, r)
+	cfg := getConfigSpec(t, r.Client)
 	convergeOnlinePolicy(t, r, y)
 	_, initial := readPolicyConfigMap(t, r, y, node)
 	if !bytes.Equal(initial.SSHTrust, expected) {
@@ -341,10 +340,178 @@ func TestOnlinePolicyProjectsExactSSHBinaryDataAndRemoval(t *testing.T) {
 		t.Fatal("rotated SSH trust was not projected byte-for-byte")
 	}
 	cfg.Certificates.SSHTrustBundle = nil
-	publishCertificateConfig(t, r)
+	publishCertificateConfig(t, r, cfg)
 	reconcileCertificates(t, r, y)
 	_, removed := readPolicyConfigMap(t, r, y, node)
 	if len(removed.SSHTrust) != 0 {
 		t.Fatal("removing SSH trust did not replace the projection")
+	}
+}
+
+func convergeOnlinePolicy(t *testing.T, r *YanetReconciler, y *api.Yanet) {
+	t.Helper()
+	reconcileCertificates(t, r, y)
+	markCertificatesIssued(t, r)
+	reconcileCertificates(t, r, y)
+	readyCertificateDeployments(t, r)
+	reconcileCertificates(t, r, y)
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(y), y); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readPolicyConfigMap(t *testing.T, r *YanetReconciler, y *api.Yanet, node *corev1.Node) (*corev1.ConfigMap, credentials.OnlinePolicyBundle) {
+	t.Helper()
+	cm := &corev1.ConfigMap{}
+	key := client.ObjectKey{
+		Namespace: y.Namespace, Name: manifests.PolicyConfigMapName(string(y.UID), string(node.UID)),
+	}
+	if err := r.Get(t.Context(), key, cm); err != nil {
+		t.Fatal(err)
+	}
+	if !controlledByYanet(cm, y) {
+		t.Fatal("policy projection is not owned by the installation")
+	}
+	bundle, err := credentials.DecodeOnlinePolicyBundle([]byte(cm.Data[credentials.PolicyBundleKey]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cm, bundle
+}
+
+func TestOnlinePolicyUpdatesWithoutDeploymentWritesOrCertificateReadiness(t *testing.T) {
+	r, y, node := certificateEnvironment(t)
+	other := node.DeepCopy()
+	other.ObjectMeta = metav1.ObjectMeta{Name: "other.example.test", UID: "other-node-uid"}
+	if err := r.Create(t.Context(), other); err != nil {
+		t.Fatal(err)
+	}
+	cfg := getConfigSpec(t, r.Client)
+	numa := int32(2)
+	cfg.Components.Controlplane.Numa = &numa
+	cfg.UpdateWindow = 1800
+	cfg.Components.Operators = []api.OperatorSpec{{Name: "dual",
+		Containers: []api.OperatorContainer{{Name: "dual", Image: api.ImageRef{Name: "dual", Tag: "v1"}}}}}
+	standby := api.NamedPatch{Name: "standby"}
+	standby.Patch.Raw = []byte(`{"spec":{"replicas":0}}`)
+	cfg.Patches = append(cfg.Patches, standby)
+	cfg.BoxTypes[0].Operators = map[string]api.BoxOperator{"dual": {Patches: []string{"standby"}}}
+	cfg.Certificates.Profiles = append(cfg.Certificates.Profiles,
+		api.CertificateProfile{Name: "dual-server", Component: "dual", Container: "dual", MountPath: "/certs/dual-server",
+			Usage: "server", DNSNames: []string{"{node}"}},
+		api.CertificateProfile{Name: "dual-client", Component: "dual", Container: "dual", MountPath: "/certs/dual-client",
+			Usage: "client", GatewayPermissions: []string{"/example.v1.Service/Read"}},
+	)
+	publishCertificateConfig(t, r, cfg)
+	convergeOnlinePolicy(t, r, y)
+	onBothNodes := []*corev1.Node{node, other}
+	for _, n := range onBothNodes {
+		_, bundle := readPolicyConfigMap(t, r, y, n)
+		want := api.CertificateURI(cfg.Certificates.TrustDomain, y.Namespace, string(y.UID), string(n.UID), "dual-client")
+		if len(bundle.Accounts) != 1 || bundle.Accounts[0].Username != want {
+			t.Fatalf("Node %s lost the wired disabled client's grants: %+v", n.Name, bundle)
+		}
+	}
+
+	before := &appsv1.DeploymentList{}
+	if err := r.List(t.Context(), before); err != nil {
+		t.Fatal(err)
+	}
+	numGateways := 0
+	for _, d := range before.Items {
+		if d.Labels[manifests.LabelComponent] == "controlplane" {
+			numGateways++
+			if len(manifests.OnlinePolicyTargets(&d)) != 1 {
+				t.Fatalf("%s has no managed runtime reader", d.Name)
+			}
+			variables := d.Spec.Template.Spec.Containers[0].Env
+			for _, expected := range []corev1.EnvVar{
+				{Name: "YANET_GATEWAY_AUTH_MODE", Value: "enabled"},
+				{Name: "YANET_GATEWAY_AUTH_IDENTITY_PROVIDERS_0_TYPE", Value: "file"},
+				{Name: "YANET_GATEWAY_AUTH_IDENTITY_PROVIDERS_0_PATH", Value: "/var/lib/yanet2/gateway-policy/identities.yaml"},
+				{Name: "YANET_GATEWAY_AUTH_IDENTITY_PROVIDERS_0_REFRESH_INTERVAL", Value: "5s"},
+				{Name: "YANET_GATEWAY_AUTH_PERMISSIONS_PATH", Value: "/var/lib/yanet2/gateway-policy/permissions.yaml"},
+				{Name: "YANET_GATEWAY_AUTH_PERMISSIONS_REFRESH_INTERVAL", Value: "5s"},
+			} {
+				if !slices.Contains(variables, expected) {
+					t.Fatalf("%s does not configure upstream file polling: missing %+v", d.Name, expected)
+				}
+			}
+		}
+	}
+	if numGateways != 4 {
+		t.Fatalf("expected two NUMA gateways per Node, got %d", numGateways)
+	}
+	var writes []string
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if d, ok := obj.(*appsv1.Deployment); ok {
+				writes = append(writes, "create "+d.Name)
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if d, ok := obj.(*appsv1.Deployment); ok {
+				writes = append(writes, "update "+d.Name)
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+
+	r.lastUpdateTS = time.Now()
+	r.lastUpdateHost = "unrelated.example.test"
+	cfg.Certificates.AdditionalGatewayAccounts = []api.GatewayAccount{{Username: "alice", Permissions: []string{"/example.v1.Service/Write"}}}
+	publishCertificateConfig(t, r, cfg)
+	reconcileCertificates(t, r, y)
+	projected := map[string]map[string]string{}
+	for _, n := range onBothNodes {
+		cm, bundle := readPolicyConfigMap(t, r, y, n)
+		projected[n.Name] = cm.Data
+		if len(bundle.Accounts) != 2 || bundle.Accounts[0].Username != "alice" {
+			t.Fatalf("Node %s did not receive the grant: %+v", n.Name, bundle)
+		}
+	}
+
+	// Changing the running server inventory preserves policy data. Leave both
+	// of the new role's certificates unissued.
+	y.Spec.Components = &api.YanetComponentsOverride{Operators: map[string]api.YanetComponentOverride{
+		"dual": {Enabled: helpers.PtrTrue()},
+	}}
+	y.Generation++
+	if err := r.Update(t.Context(), y); err != nil {
+		t.Fatal(err)
+	}
+	reconcileCertificates(t, r, y)
+	for _, n := range onBothNodes {
+		cm, _ := readPolicyConfigMap(t, r, y, n)
+		if !reflect.DeepEqual(cm.Data, projected[n.Name]) {
+			t.Fatalf("pending dual-role server changed authorization on %s", n.Name)
+		}
+	}
+	if count := len(listCertificates(t, r)); count != 6 {
+		t.Fatalf("test did not reach unrelated certificate issuance: got %d Certificates", count)
+	}
+
+	cfg.Certificates.AdditionalGatewayAccounts = nil
+	cfg.Certificates.Profiles[2].GatewayPermissions = nil
+	publishCertificateConfig(t, r, cfg)
+	reconcileCertificates(t, r, y)
+	for _, n := range onBothNodes {
+		_, bundle := readPolicyConfigMap(t, r, y, n)
+		if bundle.Accounts == nil || len(bundle.Accounts) != 0 {
+			t.Fatalf("Node %s did not receive an explicit empty policy: %+v", n.Name, bundle)
+		}
+	}
+	if len(writes) != 0 {
+		t.Fatalf("policy edits and pending issuance wrote Deployment objects: %v", writes)
+	}
+	for _, old := range before.Items {
+		current := &appsv1.Deployment{}
+		if err := r.Get(t.Context(), client.ObjectKeyFromObject(&old), current); err != nil {
+			t.Fatal(err)
+		}
+		if current.ResourceVersion != old.ResourceVersion || !reflect.DeepEqual(current.Spec, old.Spec) {
+			t.Fatalf("Deployment changed: %s", old.Name)
+		}
 	}
 }

@@ -77,9 +77,6 @@ var _ = Describe("AutoSync Behavior E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, config)).Should(Succeed())
 
-			// Give YanetConfigReconciler time to update GlobalConfig snapshot
-			time.Sleep(1000 * time.Millisecond)
-
 			node = &corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   nodeName,
@@ -103,23 +100,6 @@ var _ = Describe("AutoSync Behavior E2E Tests", func() {
 			if config != nil {
 				_ = k8sClient.Delete(testContext, config)
 			}
-		})
-
-		It("Should not create Deployments when autoSync=false", func() {
-			yanet := &yanetv1alpha1.Yanet{
-				ObjectMeta: metav1.ObjectMeta{Name: "autosync-false-v2", Namespace: ns},
-				Spec: yanetv1alpha1.YanetSpec{
-					BoxType:      boxTypeNm,
-					NodeSelector: map[string]string{selKey: selVal},
-					AutoSync:     helpers.PtrBool(false),
-				},
-			}
-			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
-
-			Consistently(func() (int, error) {
-				return countDeployments(testContext, ns)
-			}, 3*time.Second, 500*time.Millisecond).Should(Equal(0),
-				"no deployments should be created when autoSync=false")
 		})
 
 		It("Should create Deployments when autoSync=true", func() {
@@ -150,9 +130,16 @@ var _ = Describe("AutoSync Behavior E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
+			// Wait for report-only reconciliation before checking for non-creation.
+			Eventually(func() (int, error) {
+				current := &yanetv1alpha1.Yanet{}
+				err := k8sClient.Get(testContext, client.ObjectKeyFromObject(yanet), current)
+				return len(current.Status.Sync.OutOfSync), err
+			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0))
 			Consistently(func() (int, error) {
 				return countDeployments(testContext, ns)
-			}, 2*time.Second, 500*time.Millisecond).Should(Equal(0))
+			}, 3*time.Second, 500*time.Millisecond).Should(Equal(0),
+				"no deployments should be created when autoSync=false")
 
 			Expect(k8sClient.Get(testContext, types.NamespacedName{Name: "autosync-toggle-v2", Namespace: ns}, yanet)).Should(Succeed())
 			yanet.Spec.AutoSync = helpers.PtrBool(true)
@@ -211,9 +198,6 @@ var _ = Describe("AutoSync Behavior E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, config)).Should(Succeed())
 
-			// Give YanetConfigReconciler time to update GlobalConfig snapshot
-			time.Sleep(1000 * time.Millisecond)
-
 			node = &corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   nodeName,
@@ -250,18 +234,18 @@ var _ = Describe("AutoSync Behavior E2E Tests", func() {
 			}
 			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
 
-			Eventually(func() bool {
+			Eventually(func() (bool, error) {
 				depList := &appsv1.DeploymentList{}
 				if err := k8sClient.List(testContext, depList, client.InNamespace(ns)); err != nil {
-					return false
+					return false, err
 				}
 				for i := range depList.Items {
 					ann := depList.Items[i].Spec.Template.Annotations
 					if ann != nil && ann["patched"] == "true" {
-						return true
+						return true, nil
 					}
 				}
-				return false
+				return false, nil
 			}, 15*time.Second, 500*time.Millisecond).Should(BeTrue(),
 				"patch should be applied to deployment when autoSync=true")
 		})

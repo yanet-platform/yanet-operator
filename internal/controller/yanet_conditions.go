@@ -19,11 +19,16 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
+	"strings"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	"github.com/yanet-platform/yanet-operator/internal/helpers"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -41,9 +46,7 @@ import (
 //     declared but missing.
 //   - Ready: aggregate (Available && !Degraded && !Progressing).
 //
-// Existing conditions that are already at the desired Status with the
-// same Reason/Message are kept verbatim so LastTransitionTime stays
-// stable.
+// LastTransitionTime changes only when condition Status changes.
 func computeConditions(yanet *yanetv1alpha1.Yanet, missingOperators map[string]struct{}) []metav1.Condition {
 	now := metav1.Now()
 	gen := yanet.Generation
@@ -144,8 +147,11 @@ func computeConditions(yanet *yanetv1alpha1.Yanet, missingOperators map[string]s
 		ready.Message = "See Available/Progressing/Degraded conditions"
 	}
 
-	out := []metav1.Condition{avail, prog, deg, ready}
-	return mergeConditions(yanet.Status.Conditions, out, now)
+	out := slices.Clone(yanet.Status.Conditions)
+	for _, condition := range []metav1.Condition{avail, prog, deg, ready} {
+		meta.SetStatusCondition(&out, condition)
+	}
+	return out
 }
 
 // setConditionsDegraded is a fast-path used by error-out branches that bail
@@ -169,62 +175,57 @@ func setConditionsDegraded(yanet *yanetv1alpha1.Yanet, reason, message string) {
 		Reason:             "NotReady",
 		Message:            "See Degraded condition",
 	}
-	yanet.Status.Conditions = mergeConditions(yanet.Status.Conditions, []metav1.Condition{deg, ready}, now)
+	meta.SetStatusCondition(&yanet.Status.Conditions, deg)
+	meta.SetStatusCondition(&yanet.Status.Conditions, ready)
 }
 
-// mergeConditions overlays new conditions onto existing ones, keeping
-// LastTransitionTime stable when (Status, Reason) did not change for
-// a given Type.
-func mergeConditions(existing, fresh []metav1.Condition, now metav1.Time) []metav1.Condition {
-	byType := make(map[string]metav1.Condition, len(existing))
-	for _, c := range existing {
-		byType[c.Type] = c
-	}
-	out := make([]metav1.Condition, 0, len(fresh)+len(existing))
-	seen := map[string]struct{}{}
-	for _, nc := range fresh {
-		if old, ok := byType[nc.Type]; ok {
-			if old.Status == nc.Status && old.Reason == nc.Reason {
-				nc.LastTransitionTime = old.LastTransitionTime
-			}
-		}
-		out = append(out, nc)
-		seen[nc.Type] = struct{}{}
-	}
-	// Preserve any pre-existing condition Types that were not
-	// overwritten by the fresh slice (defensive: keeps custom
-	// conditions written elsewhere alive).
-	for _, oc := range existing {
-		if _, ok := seen[oc.Type]; !ok {
-			out = append(out, oc)
-		}
-	}
-	_ = now
-	return out
-}
-
-// collectPods lists Pods labelled as ours and groups their names
-// by phase. An empty result is fine and merely means no Pod has been
-// scheduled yet.
+// collectPods lists Pods labelled as ours, groups their names by phase and
+// reports the declared image tags of running dataplane containers.
 func collectPods(
 	ctx context.Context,
 	cl client.Client,
 	yanet *yanetv1alpha1.Yanet,
-) (map[corev1.PodPhase][]string, error) {
-	pods := &corev1.PodList{}
-	if err := cl.List(ctx, pods,
+) (pods map[corev1.PodPhase][]string, version string, err error) {
+	list := &corev1.PodList{}
+	if err := cl.List(ctx, list,
 		client.InNamespace(yanet.Namespace),
 		client.MatchingLabels{manifests.LabelYanet: yanet.Name},
 	); err != nil {
-		return nil, fmt.Errorf("list Pods for Yanet %s/%s: %w", yanet.Namespace, yanet.Name, err)
+		return nil, "", fmt.Errorf("list Pods for Yanet %s/%s: %w", yanet.Namespace, yanet.Name, err)
 	}
-	out := map[corev1.PodPhase][]string{}
-	for i := range pods.Items {
-		p := &pods.Items[i]
-		out[p.Status.Phase] = append(out[p.Status.Phase], p.Name)
+	pods = map[corev1.PodPhase][]string{}
+	tags := map[string]struct{}{}
+	for i := range list.Items {
+		p := &list.Items[i]
+		pods[p.Status.Phase] = append(pods[p.Status.Phase], p.Name)
+		if p.Status.Phase != corev1.PodRunning || p.Labels[manifests.LabelComponent] != string(helpers.KindDataplane) {
+			continue
+		}
+		if !slices.ContainsFunc(p.Status.ContainerStatuses, func(container corev1.ContainerStatus) bool {
+			return container.Name == yanetv1alpha1.DataplaneContainerName && container.State.Running != nil
+		}) {
+			continue
+		}
+		for _, container := range p.Spec.Containers {
+			if container.Name == yanetv1alpha1.DataplaneContainerName {
+				if tag := imageTag(container.Image); tag != "" {
+					tags[tag] = struct{}{}
+				}
+			}
+		}
 	}
-	for k := range out {
-		sort.Strings(out[k])
+	for k := range pods {
+		sort.Strings(pods[k])
 	}
-	return out, nil
+	return pods, strings.Join(slices.Sorted(maps.Keys(tags)), ","), nil
+}
+
+// imageTag returns the tag of an image reference without its digest.
+func imageTag(image string) string {
+	image, _, _ = strings.Cut(image, "@")
+	name := image[strings.LastIndex(image, "/")+1:]
+	if _, tag, found := strings.Cut(name, ":"); found {
+		return tag
+	}
+	return ""
 }

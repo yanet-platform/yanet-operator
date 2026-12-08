@@ -98,20 +98,26 @@ func TestOnlinePolicyDeliveryAndOfflineStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeIdentities, beforePermissions := read("identities.yaml"), read("permissions.yaml")
-	for _, invalid := range []string{
-		`{`, `{}`, `{"accounts":null}`, `{"accounts":[],"ssh_trust":"YmFk"}`,
-		`{"accounts":[],"unknown":true}`, `{"accounts":[]} {}`,
-		strings.Repeat(" ", credentials.MaxPolicyBundleSize+1),
+	for _, invalid := range []struct{ name, body string }{
+		{"truncated JSON", `{`},
+		{"missing accounts", `{}`},
+		{"null accounts", `{"accounts":null}`},
+		{"invalid SSH trust", `{"accounts":[],"ssh_trust":"YmFk"}`},
+		{"unknown field", `{"accounts":[],"unknown":true}`},
+		{"extra JSON object", `{"accounts":[]} {}`},
+		{"oversized bundle", strings.Repeat(" ", credentials.MaxPolicyBundleSize+1)},
 	} {
-		write(t, source, []byte(invalid))
-		if err := run("--once"); err == nil {
-			t.Fatal("invalid projection was accepted")
-		}
-		if !bytes.Equal(read("identities.yaml"), beforeIdentities) ||
-			!bytes.Equal(read("permissions.yaml"), beforePermissions) ||
-			!bytes.Equal(read("ssh-ca.pub"), trust) {
-			t.Fatal("invalid projection changed the local policy")
-		}
+		t.Run(invalid.name, func(t *testing.T) {
+			write(t, source, []byte(invalid.body))
+			if err := run("--once"); err == nil {
+				t.Fatal("invalid projection was accepted")
+			}
+			if !bytes.Equal(read("identities.yaml"), beforeIdentities) ||
+				!bytes.Equal(read("permissions.yaml"), beforePermissions) ||
+				!bytes.Equal(read("ssh-ca.pub"), trust) {
+				t.Fatal("invalid projection changed the local policy")
+			}
+		})
 	}
 	bundle.Accounts[0].Permissions = []string{"/example.Service/Write"}
 	project(bundle)

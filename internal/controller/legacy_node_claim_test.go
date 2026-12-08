@@ -56,8 +56,8 @@ func TestLegacyNodeClaimWaitsForObservedProducer(t *testing.T) {
 			case "exact-set-pin":
 				set.Spec.Template.Spec.NodeName = a.Name
 			}
-			r, snapshot := makeReconcilerEnv(t, objects...)
-			snapshot.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, objects...)
+			setConfig(t, r.Client, minimalConfig())
 			assertReconcile := func(wantNode string) {
 				t.Helper()
 				if _, err := reviewReconcile(testContext, r, claimant); err != nil {
@@ -185,8 +185,8 @@ func TestLegacyNodeClaimFollowsBoundPodAfterHostnameChange(t *testing.T) {
 				winner.Spec.Template.Spec = corev1.PodSpec{NodeName: node.Name}
 				objects = append(objects, a, neighbor, winner)
 			}
-			r, snapshot := makeReconcilerEnv(t, objects...)
-			snapshot.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, objects...)
+			setConfig(t, r.Client, minimalConfig())
 			node.Labels[corev1.LabelHostname] = node.Name
 			if err := r.Update(testContext, node); err != nil {
 				t.Fatal(err)
@@ -313,8 +313,8 @@ func TestLegacyNodeClaimDirectMatchWaitsForDrain(t *testing.T) {
 				neighborChildren = []client.Object{otherPod, otherSet}
 				objects = append(objects, neighborChildren...)
 			}
-			r, snapshot := makeReconcilerEnv(t, objects...)
-			snapshot.Config = minimalConfig()
+			r, _ := makeReconcilerEnv(t, objects...)
+			setConfig(t, r.Client, minimalConfig())
 			assertUnchanged := func(expected *appsv1.Deployment) {
 				t.Helper()
 				actual := &appsv1.Deployment{}

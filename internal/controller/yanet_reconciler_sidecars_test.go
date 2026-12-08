@@ -43,8 +43,8 @@ func TestReconcile_BirdConsumersHaveNoNameBasedDependency(t *testing.T) {
 			if !bird {
 				delete(config.BoxTypes[0].Components.Dataplane.Sidecars, "bird")
 			}
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-			snapshot.Config = config
+			r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+			setConfig(t, r.Client, config)
 			before := config.DeepCopy()
 			if _, err := reviewReconcile(context.Background(), r, yanet); err != nil {
 				t.Fatal(err)
@@ -55,7 +55,7 @@ func TestReconcile_BirdConsumersHaveNoNameBasedDependency(t *testing.T) {
 					t.Fatalf("role %s was not enabled", role)
 				}
 			}
-			if !reflect.DeepEqual(before, &snapshot.Config) {
+			if after := getConfigSpec(t, r.Client); !reflect.DeepEqual(before, &after) {
 				t.Fatal("reconcile mutated the palette")
 			}
 		})
@@ -80,8 +80,8 @@ func TestReconcile_DisabledSidecarReservedTarget(t *testing.T) {
 			}
 			config.Patches = append(config.Patches, api.NamedPatch{Name: "capture-port", Patch: runtime.RawExtension{Raw: []byte(fmt.Sprintf(`{"spec":{"template":{"spec":{"containers":[{"name":"dataplane","ports":[{"name":%q,"containerPort":9000}]}]}}}}`, target))}})
 			config.BoxTypes[0].Components.Dataplane.Patches = []string{"capture-port"}
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-			snapshot.Config = config
+			r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+			setConfig(t, r.Client, config)
 			if _, err := reviewReconcile(context.Background(), r, yanet); err == nil || !strings.Contains(err.Error(), target) {
 				t.Fatalf("disabled sidecar released its Service target: %v", err)
 			}
@@ -122,8 +122,8 @@ func TestReconcile_DisabledSidecarServiceStatus(t *testing.T) {
 				if !noNodes {
 					objects = append(objects, reviewNode())
 				}
-				r, snapshot := makeReconcilerEnv(t, objects...)
-				shared := &YanetConfigReconciler{Client: r.Client, Scheme: r.Scheme, GlobalConfig: snapshot}
+				r, _ := makeReconcilerEnv(t, objects...)
+				shared := &YanetConfigReconciler{Client: r.Client}
 				if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 					t.Fatal(err)
 				}

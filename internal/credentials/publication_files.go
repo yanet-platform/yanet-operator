@@ -15,9 +15,13 @@ import (
 )
 
 func lockPublication(root *os.Root, flags int) (*os.File, error) {
-	lock, err := root.OpenFile(".publish-lock", flags, 0o600)
+	lock, err := root.OpenFile(".publish-lock", flags|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open credential publication lock: %w", err)
+	}
+	if err := requireRegularFile(lock); err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("check credential publication lock: %w", err)
 	}
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = lock.Close()

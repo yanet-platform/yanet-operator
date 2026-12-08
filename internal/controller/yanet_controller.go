@@ -26,7 +26,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,11 +41,7 @@ type YanetReconciler struct {
 	client.Client
 	// APIReader verifies the source of policy revisions without cache ordering assumptions.
 	APIReader client.Reader
-	Scheme    *runtime.Scheme
 	Recorder  events.EventRecorder
-	// GlobalConfig is the in-memory v1alpha1 YanetConfig snapshot
-	// maintained by YanetConfigReconciler.
-	GlobalConfig *yanetv1alpha1.MutexYanetConfigSpec
 	// ManageCertificates opts into watching the optional cert-manager v1 API.
 	ManageCertificates bool
 
@@ -130,7 +125,7 @@ func (r *YanetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 //   - corev1.Node (mapped to Yanet via nodeSelector)
 //   - appsv1.Deployment and corev1.ConfigMap (Owns)
 //   - corev1.Pod (mapped by manifests.LabelYanet to enqueue the
-//     owning Yanet when a managed Pod changes phase or loses its label)
+//     owning Yanet when a managed Pod changes status or loses its label)
 func (r *YanetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.APIReader = mgr.GetAPIReader()
 	builder := ctrl.NewControllerManagedBy(mgr).
@@ -150,11 +145,16 @@ func (r *YanetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // SSH bundles are externally provisioned, not necessarily owned by a Yanet.
-// Filter by the in-memory reference before any API inventory, then fan out only
+// Filter by the cached reference before any API inventory, then fan out only
 // within the source namespace (ConfigMapKeySelector is namespace-local).
 func (r *YanetReconciler) mapSSHTrustToYanets(ctx context.Context, obj client.Object) []ctrl.Request {
-	config, loaded := r.snapshotYanetConfig()
-	if !loaded || config.Certificates == nil || config.Certificates.SSHTrustBundle == nil || obj.GetName() != config.Certificates.SSHTrustBundle.Name {
+	// This mapper reads the trust-bundle reference without modifying the palette.
+	config, err := readYanetConfig(ctx, r.Client, client.UnsafeDisableDeepCopy)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "failed to read the SSH trust bundle reference")
+		return nil
+	}
+	if config == nil || config.Spec.Certificates == nil || config.Spec.Certificates.SSHTrustBundle == nil || obj.GetName() != config.Spec.Certificates.SSHTrustBundle.Name {
 		return nil
 	}
 	list := &yanetv1alpha1.YanetList{}
@@ -172,15 +172,11 @@ func (r *YanetReconciler) mapSSHTrustToYanets(ctx context.Context, obj client.Ob
 // mapConfigToYanets enqueues all Yanet CRs whenever the
 // YanetConfig object changes. This is required so that component
 // spec changes (e.g. hugepages count/size) trigger a re-reconcile of
-// all installations that depend on the config snapshot.
+// all installations that depend on the palette.
 func (r *YanetReconciler) mapConfigToYanets(ctx context.Context, _ client.Object) []ctrl.Request {
-	if _, err := refreshYanetConfigSnapshot(ctx, r.Client, r.GlobalConfig); err != nil {
-		// Refresh already cleared the failed read under the publication lock.
-		// Clearing here could erase a newer snapshot published in the meantime.
-		log.FromContext(ctx).Error(err, "failed to refresh YanetConfig snapshot before enqueueing Yanet resources")
-	}
 	list := &yanetv1alpha1.YanetList{}
 	if err := r.Client.List(ctx, list); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list Yanet installations for config change")
 		return nil
 	}
 	out := make([]ctrl.Request, 0, len(list.Items))
@@ -212,7 +208,7 @@ func (r *YanetReconciler) mapNodeToYanets(ctx context.Context, obj client.Object
 }
 
 // mapPodToYanet enqueues the owning Yanet when a managed Pod
-// changes phase. The Yanet name is read from the Pod's
+// changes. The Yanet name is read from the Pod's
 // "yanet.yanet-platform.io/yanet" label set by the builder.
 func (r *YanetReconciler) mapPodToYanet(_ context.Context, obj client.Object) []ctrl.Request {
 	pod, ok := obj.(*corev1.Pod)

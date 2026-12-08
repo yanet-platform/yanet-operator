@@ -49,7 +49,6 @@ var k8sClient client.Client
 var testEnv *envtest.Environment
 var ctx context.Context
 var cancel context.CancelFunc
-var globalConfig *yanetv1alpha1.MutexYanetConfigSpec
 var managerDone chan error
 
 func TestControllers(t *testing.T) {
@@ -109,20 +108,15 @@ var _ = BeforeSuite(func() {
 	Expect(yanetv1alpha1.SetupYanetWebhookWithManager(k8sManager)).To(Succeed())
 	Expect(yanetv1alpha1.SetupYanetConfigWebhookWithManager(k8sManager)).To(Succeed())
 
-	// Wire the installation and palette controllers to the same snapshot.
-	globalConfig = &yanetv1alpha1.MutexYanetConfigSpec{}
 	err = (&YanetReconciler{
-		Client:       k8sManager.GetClient(),
-		Scheme:       k8sManager.GetScheme(),
-		Recorder:     k8sManager.GetEventRecorder("yanet-controller"),
-		GlobalConfig: globalConfig,
+		Client:   k8sManager.GetClient(),
+		Recorder: k8sManager.GetEventRecorder("yanet-controller"),
 	}).SetupWithManager(k8sManager)
 	Expect(err).ToNot(HaveOccurred())
 
 	err = (&YanetConfigReconciler{
-		Client:       k8sManager.GetClient(),
-		Scheme:       k8sManager.GetScheme(),
-		GlobalConfig: globalConfig,
+		Client: k8sManager.GetClient(),
+		Scheme: k8sManager.GetScheme(),
 	}).SetupWithManager(k8sManager)
 	Expect(err).ToNot(HaveOccurred())
 

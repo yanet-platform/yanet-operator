@@ -130,7 +130,7 @@ var _ = Describe("Runtime image and hugepage defaults", func() {
 		deployments, err := manifests.RenderDeployments(build, component, nil)
 		Expect(err).NotTo(HaveOccurred())
 		container := deployments[0].Spec.Template.Spec.Containers[0]
-		Expect(container.Image).To(Equal("dataplane:0.1.1"))
+		Expect(container.Image).To(Equal("dp:0.1.1"))
 		requested, limited := container.Resources.Requests["hugepages-2Mi"], container.Resources.Limits["hugepages-2Mi"]
 		Expect(requested.Cmp(resource.MustParse("8Gi"))).To(BeZero())
 		Expect(limited.Cmp(resource.MustParse("8Gi"))).To(BeZero())

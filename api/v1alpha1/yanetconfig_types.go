@@ -19,7 +19,6 @@ package v1alpha1
 import (
 	"fmt"
 	"math"
-	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -445,14 +444,6 @@ type BoxDataplaneSidecar struct {
 type BoxOperator struct {
 	// +optional
 	Patches []string `json:"patches,omitempty"`
-}
-
-// MutexYanetConfigSpec wraps YanetConfigSpec for safe concurrent
-// access from the reconciler.
-// +kubebuilder:object:generate=false
-type MutexYanetConfigSpec struct {
-	Config YanetConfigSpec `json:"config,omitempty"`
-	Lock   sync.Mutex      `json:"-"`
 }
 
 // YanetConfigStatus defines the observed state of YanetConfig.

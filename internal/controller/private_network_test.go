@@ -36,15 +36,16 @@ func TestReconcilePrivateNetworkRejectsPatchesBeforeWrites(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			yanet := reviewYanet()
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
-			snapshot.Config = minimalConfig()
-			snapshot.Config.Components.Dataplane.Config = &api.ConfigSource{Inline: "opaque configuration"}
-			snapshot.Config.Patches = []api.NamedPatch{{Name: "invalid", Patch: runtime.RawExtension{Raw: []byte(tc.patch)}}}
-			snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = []string{"invalid"}
+			r, _ := makeReconcilerEnv(t, yanet, reviewNode())
+			palette := minimalConfig()
+			palette.Components.Dataplane.Config = &api.ConfigSource{Inline: "opaque configuration"}
+			palette.Patches = []api.NamedPatch{{Name: "invalid", Patch: runtime.RawExtension{Raw: []byte(tc.patch)}}}
+			palette.BoxTypes[0].Components.Dataplane.Patches = []string{"invalid"}
 			if tc.name == "same-pod-port" {
-				snapshot.Config.BoxTypes[0].Components.Dataplane.Patches = nil
-				snapshot.Config.BoxTypes[0].Components.Controlplane.Patches = []string{"invalid"}
+				palette.BoxTypes[0].Components.Dataplane.Patches = nil
+				palette.BoxTypes[0].Components.Controlplane.Patches = []string{"invalid"}
 			}
+			setConfig(t, r.Client, palette)
 			if _, err := reviewReconcile(context.Background(), r, yanet); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %s rejection: %v", tc.want, err)
 			}
@@ -77,8 +78,8 @@ func TestReconcilePrivateNetworkDoesNotReserveNodePorts(t *testing.T) {
 	yanet := reviewYanet()
 	foreign := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "other"}, Spec: corev1.PodSpec{NodeName: "test-node", HostNetwork: true,
 		Containers: []corev1.Container{{Name: "foreign", Ports: []corev1.ContainerPort{{ContainerPort: 8080}, {ContainerPort: 8081}}}}}}
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode(), foreign)
-	snapshot.Config = minimalConfig()
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode(), foreign)
+	setConfig(t, r.Client, minimalConfig())
 	if _, err := reviewReconcile(context.Background(), r, yanet); err != nil {
 		t.Fatal(err)
 	}

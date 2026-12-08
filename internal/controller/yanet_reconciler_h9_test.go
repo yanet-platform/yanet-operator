@@ -30,7 +30,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -39,288 +38,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-// ---------------------------------------------------------------------------
-// F23: updateStatus — RetryOnConflict on Status().Update
-// ---------------------------------------------------------------------------
-
-// TestUpdateStatus_RetriesOnConflict verifies that a transient 409
-// Conflict from Status().Update is retried with a fresh Get and the
-// final write succeeds with the latest ResourceVersion.
-func TestUpdateStatus_RetriesOnConflict(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "y", Namespace: "yanet", ResourceVersion: "1",
-		},
-	}
-	s := newSchemeForTest(t)
-
-	var statusUpdates int32
-	cl := fake.NewClientBuilder().
-		WithScheme(s).
-		WithObjects(yanet).
-		WithStatusSubresource(&yanetv1alpha1.Yanet{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourceUpdate: func(
-				ctx context.Context,
-				c client.Client,
-				subResourceName string,
-				obj client.Object,
-				opts ...client.SubResourceUpdateOption,
-			) error {
-				if subResourceName != "status" {
-					return c.Status().Update(ctx, obj, opts...)
-				}
-				if atomic.AddInt32(&statusUpdates, 1) == 1 {
-					return apierrors.NewConflict(
-						schema.GroupResource{Group: "yanet.yanet-platform.io", Resource: "yanets"},
-						obj.GetName(),
-						errConflict("first attempt"),
-					)
-				}
-				return c.Status().Update(ctx, obj, opts...)
-			},
-		}).
-		Build()
-
-	r := &YanetReconciler{
-		Client:       cl,
-		Scheme:       s,
-		GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{},
-	}
-
-	mutateCalls := 0
-	err := r.updateStatus(context.Background(), yanet, func(fresh *yanetv1alpha1.Yanet) {
-		mutateCalls++
-		fresh.Status.Services = []string{"svc"}
-	})
-	if err != nil {
-		t.Fatalf("updateStatus: %v", err)
-	}
-	if got := atomic.LoadInt32(&statusUpdates); got != 2 {
-		t.Errorf("expected 2 status update attempts (1 conflict + 1 success), got %d", got)
-	}
-	if mutateCalls != 2 {
-		t.Errorf("mutate must be invoked once per attempt, got %d", mutateCalls)
-	}
-	// Verify the final write landed.
-	got := &yanetv1alpha1.Yanet{}
-	if err := cl.Get(context.Background(), types.NamespacedName{Name: "y", Namespace: "yanet"}, got); err != nil {
-		t.Fatalf("get: %v", err)
-	}
-	if len(got.Status.Services) != 1 || got.Status.Services[0] != "svc" {
-		t.Errorf("status not persisted, got Services=%v", got.Status.Services)
-	}
-	if yanet.Status.Services == nil {
-		t.Errorf("local Status not synced from server response")
-	}
-}
-
 // errConflict is a tiny helper because k8s NewConflict expects a
 // concrete error and we don't want to import fmt for one line.
 type errConflict string
 
 func (e errConflict) Error() string { return string(e) }
-
-// newSchemeForTest builds the scheme used by the F23 tests.
-func newSchemeForTest(t *testing.T) *runtime.Scheme {
-	t.Helper()
-	s := runtime.NewScheme()
-	if err := yanetv1alpha1.AddToScheme(s); err != nil {
-		t.Fatalf("v2 scheme: %v", err)
-	}
-	if err := appsv1.AddToScheme(s); err != nil {
-		t.Fatalf("apps: %v", err)
-	}
-	if err := corev1.AddToScheme(s); err != nil {
-		t.Fatalf("core: %v", err)
-	}
-	return s
-}
-
-// ---------------------------------------------------------------------------
-// mergeManagedKV — table-driven
-// ---------------------------------------------------------------------------
-
-func TestMergeManagedKV_TableDriven(t *testing.T) {
-	cases := []struct {
-		name        string
-		existing    map[string]string
-		desired     map[string]string
-		prevManaged []string
-		want        map[string]string
-	}{
-		{
-			name: "nil_nil_returns_nil",
-			want: nil,
-		},
-		{
-			name:     "empty_empty_returns_nil",
-			existing: map[string]string{},
-			desired:  map[string]string{},
-			want:     nil,
-		},
-		{
-			name:     "disjoint_keys_kept",
-			existing: map[string]string{"a": "1"},
-			desired:  map[string]string{"b": "2"},
-			want:     map[string]string{"a": "1", "b": "2"},
-		},
-		{
-			name:     "desired_overrides_existing",
-			existing: map[string]string{"a": "old"},
-			desired:  map[string]string{"a": "new"},
-			want:     map[string]string{"a": "new"},
-		},
-		{
-			name:     "foreign_keys_preserved",
-			existing: map[string]string{"sidecar.istio.io/inject": "true", "owned": "old"},
-			desired:  map[string]string{"owned": "new"},
-			want:     map[string]string{"sidecar.istio.io/inject": "true", "owned": "new"},
-		},
-		{
-			name:     "empty_desired_keeps_existing_when_no_prev",
-			existing: map[string]string{"a": "1"},
-			want:     map[string]string{"a": "1"},
-		},
-		{
-			name:        "prev_managed_key_removed_when_retracted",
-			existing:    map[string]string{"a": "1", "b": "2", "foreign": "z"},
-			desired:     map[string]string{"a": "1"},
-			prevManaged: []string{"a", "b"},
-			want:        map[string]string{"a": "1", "foreign": "z"},
-		},
-		{
-			name:        "prev_managed_kept_when_still_desired",
-			existing:    map[string]string{"a": "old", "b": "2"},
-			desired:     map[string]string{"a": "new", "b": "2"},
-			prevManaged: []string{"a", "b"},
-			want:        map[string]string{"a": "new", "b": "2"},
-		},
-		{
-			name:        "foreign_kept_even_when_prev_listed_other_keys",
-			existing:    map[string]string{"a": "1", "sidecar.istio.io/inject": "true"},
-			desired:     map[string]string{},
-			prevManaged: []string{"a"},
-			want:        map[string]string{"sidecar.istio.io/inject": "true"},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := mergeManagedKV(tc.existing, tc.desired, tc.prevManaged)
-			if len(got) != len(tc.want) {
-				t.Fatalf("len mismatch: got %v want %v", got, tc.want)
-			}
-			for k, v := range tc.want {
-				if got[k] != v {
-					t.Errorf("key %q: got %q want %q", k, got[k], v)
-				}
-			}
-		})
-	}
-}
-
-// ---------------------------------------------------------------------------
-// mergeManagedMeta — tracking-annotation flow
-// ---------------------------------------------------------------------------
-
-func TestMergeManagedMeta_FirstReconcile(t *testing.T) {
-	fresh := &metav1.ObjectMeta{}
-	desired := &metav1.ObjectMeta{
-		Labels:      map[string]string{"a": "1", "b": "2"},
-		Annotations: map[string]string{"x": "X"},
-	}
-	mergeManagedMeta(fresh, desired)
-
-	if fresh.Labels["a"] != "1" || fresh.Labels["b"] != "2" {
-		t.Errorf("labels not applied: %v", fresh.Labels)
-	}
-	if fresh.Annotations["x"] != "X" {
-		t.Errorf("annotation not applied: %v", fresh.Annotations)
-	}
-	if got := fresh.Annotations[manifests.AnnotationManagedLabels]; got != "a,b" {
-		t.Errorf("managed-labels tracker: got %q want %q", got, "a,b")
-	}
-	if got := fresh.Annotations[manifests.AnnotationManagedAnnotations]; got != "x" {
-		t.Errorf("managed-annotations tracker: got %q want %q", got, "x")
-	}
-}
-
-func TestMergeManagedMeta_RetractedKeyRemoved(t *testing.T) {
-	fresh := &metav1.ObjectMeta{
-		Labels: map[string]string{"a": "1", "b": "2", "sidecar.istio.io/inject": "true"},
-		Annotations: map[string]string{
-			manifests.AnnotationManagedLabels: "a,b",
-		},
-	}
-	desired := &metav1.ObjectMeta{
-		Labels: map[string]string{"a": "1"},
-	}
-	mergeManagedMeta(fresh, desired)
-
-	if _, ok := fresh.Labels["b"]; ok {
-		t.Errorf("retracted label %q must be removed: %v", "b", fresh.Labels)
-	}
-	if fresh.Labels["a"] != "1" {
-		t.Errorf("kept label dropped: %v", fresh.Labels)
-	}
-	if fresh.Labels["sidecar.istio.io/inject"] != "true" {
-		t.Errorf("foreign label dropped: %v", fresh.Labels)
-	}
-	if got := fresh.Annotations[manifests.AnnotationManagedLabels]; got != "a" {
-		t.Errorf("tracker not refreshed: got %q want %q", got, "a")
-	}
-}
-
-func TestMergeManagedMeta_AllKeysRetracted_TrackerCleared(t *testing.T) {
-	fresh := &metav1.ObjectMeta{
-		Labels: map[string]string{"a": "1", "foreign": "z"},
-		Annotations: map[string]string{
-			manifests.AnnotationManagedLabels: "a",
-		},
-	}
-	desired := &metav1.ObjectMeta{}
-	mergeManagedMeta(fresh, desired)
-
-	if _, ok := fresh.Labels["a"]; ok {
-		t.Errorf("retracted label must be removed: %v", fresh.Labels)
-	}
-	if fresh.Labels["foreign"] != "z" {
-		t.Errorf("foreign label must survive: %v", fresh.Labels)
-	}
-	if _, ok := fresh.Annotations[manifests.AnnotationManagedLabels]; ok {
-		t.Errorf("tracker must be cleared when desired has no labels: %v", fresh.Annotations)
-	}
-}
-
-func TestMergeManagedMeta_PreTrackingResource_NoRemoval(t *testing.T) {
-	// Resource created before tracking annotations existed: prev is
-	// empty, so no key is removed even if it disappears from desired.
-	fresh := &metav1.ObjectMeta{
-		Labels: map[string]string{"a": "1", "b": "2"},
-	}
-	desired := &metav1.ObjectMeta{
-		Labels: map[string]string{"a": "1"},
-	}
-	mergeManagedMeta(fresh, desired)
-
-	if fresh.Labels["b"] != "2" {
-		t.Errorf("pre-tracking key must NOT be removed on first reconcile: %v", fresh.Labels)
-	}
-	if got := fresh.Annotations[manifests.AnnotationManagedLabels]; got != "a" {
-		t.Errorf("tracker should now reflect current desired set: got %q want %q", got, "a")
-	}
-}
-
-func TestMergeManagedMeta_DeterministicTrackerOrder(t *testing.T) {
-	desired := &metav1.ObjectMeta{
-		Labels: map[string]string{"z": "Z", "a": "A", "m": "M"},
-	}
-	fresh := &metav1.ObjectMeta{}
-	mergeManagedMeta(fresh, desired)
-	if got := fresh.Annotations[manifests.AnnotationManagedLabels]; got != "a,m,z" {
-		t.Errorf("tracker must be sorted: got %q want %q", got, "a,m,z")
-	}
-}
 
 // ---------------------------------------------------------------------------
 // F23: Deployment and shared Service apply safety (R9+R10)
@@ -355,7 +77,7 @@ func TestApplyDeployment_RetriesConflictAndMergesLabels(t *testing.T) {
 		},
 	}
 
-	s := newSchemeForTest(t)
+	s := testScheme(t)
 	var updates int32
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
@@ -378,7 +100,7 @@ func TestApplyDeployment_RetriesConflictAndMergesLabels(t *testing.T) {
 			},
 		}).
 		Build()
-	r := &YanetReconciler{Client: cl, Scheme: s}
+	r := &YanetReconciler{Client: cl}
 
 	state, requeue, err := r.applyDeployment(
 		context.Background(),
@@ -418,7 +140,7 @@ func TestApplyDeployment_RevalidatesOwnershipInsideRetry(t *testing.T) {
 	}}
 	desired := existing.DeepCopy()
 	desired.Labels = map[string]string{"v": "new"}
-	s := newSchemeForTest(t)
+	s := testScheme(t)
 	var gets int32
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
@@ -438,7 +160,7 @@ func TestApplyDeployment_RevalidatesOwnershipInsideRetry(t *testing.T) {
 			},
 		}).
 		Build()
-	r := &YanetReconciler{Client: cl, Scheme: s}
+	r := &YanetReconciler{Client: cl}
 
 	state, _, err := r.applyDeployment(
 		context.Background(), desired, true, 0, "node-A", silentLogger(),
@@ -465,7 +187,7 @@ func TestReconcileYanet_PruneFailureReturnsErrorAndDegrades(t *testing.T) {
 			OwnerReferences: []metav1.OwnerReference{yanetOwnerReferenceForTest()},
 		},
 	}
-	s := newSchemeForTest(t)
+	s := testScheme(t)
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(yanet, orphan).
@@ -481,11 +203,8 @@ func TestReconcileYanet_PruneFailureReturnsErrorAndDegrades(t *testing.T) {
 		Build()
 	r := &YanetReconciler{
 		Client: cl,
-		Scheme: s,
-		GlobalConfig: &yanetv1alpha1.MutexYanetConfigSpec{
-			Config: minimalConfig(),
-		},
 	}
+	setConfig(t, cl, minimalConfig())
 
 	result, err := r.reconcileYanet(context.Background(), yanet)
 	if err == nil || !strings.Contains(err.Error(), "prune orphans") {
@@ -530,7 +249,7 @@ func TestApplySharedService_RefusesEmptyPorts(t *testing.T) {
 			Ports:    nil, // bug from builder
 		},
 	}
-	s := newSchemeForTest(t)
+	s := testScheme(t)
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(existing).Build()
 	r := &YanetConfigReconciler{Client: cl, Scheme: s}
 	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(existing), existing); err != nil {
@@ -568,7 +287,7 @@ func TestApplySharedService_RefusesEmptySelector(t *testing.T) {
 			Selector: nil,
 		},
 	}
-	s := newSchemeForTest(t)
+	s := testScheme(t)
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(existing).Build()
 	r := &YanetConfigReconciler{Client: cl, Scheme: s}
 	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(existing), existing); err != nil {
@@ -609,7 +328,7 @@ func TestApplySharedService_RefusesForeignService(t *testing.T) {
 			Ports:    []corev1.ServicePort{{Name: "grpc", Port: 9000}},
 		},
 	}
-	s := newSchemeForTest(t)
+	s := testScheme(t)
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(existing).Build()
 	r := &YanetConfigReconciler{Client: cl, Scheme: s}
 
@@ -670,8 +389,8 @@ func TestReconcile_EmitsBoxTypeNotFoundEvent(t *testing.T) {
 		},
 		Spec: yanetv1alpha1.YanetSpec{BoxType: "no-such-box"},
 	}
-	r, snap := makeReconcilerEnv(t, yanet)
-	snap.Config = minimalConfig() // only "release" exists
+	r, _ := makeReconcilerEnv(t, yanet)
+	setConfig(t, r.Client, minimalConfig()) // only "release" exists
 	rec := events.NewFakeRecorder(8)
 	r.Recorder = rec
 

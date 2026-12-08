@@ -20,12 +20,20 @@ import (
 
 type sshWatchObserver struct {
 	client.Client
+	config         api.YanetConfigSpec
 	gets           chan client.ObjectKey
 	lock           sync.Mutex
 	listNamespaces []string
 }
 
 func (o *sshWatchObserver) Get(requestCtx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if cfg, ok := obj.(*api.YanetConfig); ok && key == (client.ObjectKey{Name: api.YanetConfigName}) {
+		// Supply a fixed palette without introducing a config watch event;
+		// this test isolates the real ConfigMap watch and its fan-out.
+		cfg.Name = key.Name
+		cfg.Spec = *o.config.DeepCopy()
+		return nil
+	}
 	if getErr := o.Client.Get(requestCtx, key, obj, opts...); getErr != nil {
 		return getErr
 	}
@@ -90,12 +98,12 @@ func TestExternalSSHConfigMapWatchEnqueuesOnlyItsNamespace(t *testing.T) {
 	if managerErr != nil {
 		t.Fatal(managerErr)
 	}
-	observer := &sshWatchObserver{Client: manager.GetClient(), gets: make(chan client.ObjectKey, 32)}
 	seed, _, _ := certificateEnvironment(t)
-	configuration := seed.GlobalConfig.Config
+	configuration := getConfigSpec(t, seed.Client)
 	configuration.Stop = true
 	configuration.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "ssh-trust"}, Key: "ssh-ca.pub"}
-	r := &YanetReconciler{Client: observer, Scheme: scheme, GlobalConfig: &api.MutexYanetConfigSpec{Config: configuration}, ManageCertificates: true}
+	observer := &sshWatchObserver{Client: manager.GetClient(), config: configuration, gets: make(chan client.ObjectKey, 32)}
+	r := &YanetReconciler{Client: observer, ManageCertificates: true}
 	if setupErr := r.SetupWithManager(manager); setupErr != nil {
 		t.Fatal(setupErr)
 	}

@@ -42,23 +42,22 @@ Palette images independently inherit `registry`/`prefix` from `spec.images`.
 Explicit empty strings clear a segment; installation overrides do not expose
 these fields. The default image pull policy is `IfNotPresent`.
 
-## Controllers and snapshot
+## Controllers and palette
 
 `cmd/main.go` registers one scheme and two reconcilers:
 
 - `YanetReconciler` manages installation Deployments, inline ConfigMaps and status.
-- `YanetConfigReconciler` publishes the palette snapshot and owns shared Services.
+- `YanetConfigReconciler` owns shared Services declared by the palette.
 
-They share one mutex-protected `MutexYanetConfigSpec`. Readers use deep copies;
-config refresh serializes the API read with snapshot publication. The config
-watch mapper refreshes before enqueueing installations, so they do not render
-from an old palette after a change. A failed refresh clears the snapshot under
-the publication lock.
+Both reconcilers read `YanetConfig/config` from the same manager informer cache.
+Planning reads receive independent copies. The cache processes updates even
+when a reconcile is blocked, and an in-progress reconcile never republishes
+its old copy. An existing singleton is loaded even with no box types.
 
 | Watch | Mapping |
 | --- | --- |
 | `Yanet` | Installation reconcile; also enqueue the config singleton |
-| `YanetConfig` | Refresh snapshot, then enqueue all installations |
+| `YanetConfig` | Enqueue all installations |
 | `Node` | Installations whose `nodeSelector` matches |
 | `Pod` | Owning installation from the managed label, including label-removal updates |
 | Owned Deployments/ConfigMaps | Installation owner |
@@ -67,7 +66,7 @@ the publication lock.
 ## Reconcile and ownership
 
 ```text
-snapshot/config stop check → finalizer lifecycle → box/override resolution
+palette and stop check → finalizer lifecycle → box/override resolution
 → matching nodes and ownership claims → render every workload
 → patch/compose/validate all plans and producer transitions
 → apply inline ConfigMaps and Deployments (or report drift)
@@ -100,8 +99,8 @@ requests foreground Deployment deletion and waits for its completion before
 releasing the node claim. Label drift does not hide owned resources from cleanup.
 
 `YanetConfig.spec.stop: true` freezes writes, including status, finalizers and
-deletion. It does not stop running Pods. Startup reads the persisted singleton
-before writes when the snapshot has not yet loaded, preserving this stop contract.
+deletion. It does not stop running Pods. Both reconcilers recheck the cached
+flag at write boundaries; an API request already in flight is unaffected.
 
 ### Enablement and drift
 
