@@ -8,7 +8,6 @@ import (
 	"time"
 
 	api "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	corev1 "k8s.io/api/core/v1"
 	extensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -100,13 +99,11 @@ func TestExternalSSHConfigMapWatchEnqueuesOnlyItsNamespace(t *testing.T) {
 		t.Fatal(managerErr)
 	}
 	seed, _, _ := certificateEnvironment(t)
-	configuration, _ := seed.GlobalConfig.Get()
+	configuration := getConfigSpec(t, seed.Client)
 	configuration.Stop = true
 	configuration.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "ssh-trust"}, Key: "ssh-ca.pub"}
 	observer := &sshWatchObserver{Client: manager.GetClient(), config: configuration, gets: make(chan client.ObjectKey, 32)}
-	store := &configsnapshot.Store{}
-	store.Set(configuration)
-	r := &YanetReconciler{Client: observer, GlobalConfig: store, ManageCertificates: true}
+	r := &YanetReconciler{Client: observer, ManageCertificates: true}
 	if setupErr := r.SetupWithManager(manager); setupErr != nil {
 		t.Fatal(setupErr)
 	}

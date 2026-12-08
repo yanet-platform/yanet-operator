@@ -9,7 +9,6 @@ import (
 	"reflect"
 
 	api "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/helpers"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
@@ -38,9 +37,7 @@ func certificateEnvironment(t *testing.T) (*YanetReconciler, *api.Yanet, *corev1
 	if err := cl.Create(context.Background(), &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName, UID: "config-uid", Generation: 1}, Spec: *cfg.DeepCopy()}); err != nil {
 		t.Fatal(err)
 	}
-	store := &configsnapshot.Store{}
-	store.Set(cfg)
-	return &YanetReconciler{Client: cl, GlobalConfig: store, ManageCertificates: true}, yanet, node
+	return &YanetReconciler{Client: cl, ManageCertificates: true}, yanet, node
 }
 
 // Publish a configuration change at the API boundary. Fake clients do not bump generation.
@@ -197,7 +194,7 @@ func TestManagedCertificatesReportOnlyStopAndOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "stop":
-				cfg, _ := r.GlobalConfig.Get()
+				cfg := getConfigSpec(t, r.Client)
 				cfg.Stop = true
 				publishCertificateConfig(t, r, cfg)
 			case "feature-disabled":
@@ -448,7 +445,7 @@ func TestManagedCertificatesDrainDespiteCertificateFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "stop" {
-				cfg, _ := r.GlobalConfig.Get()
+				cfg := getConfigSpec(t, r.Client)
 				cfg.Stop = true
 				publishCertificateConfig(t, r, cfg)
 			}
@@ -514,7 +511,7 @@ func TestManagedCertificatesFinalPodPreflightBeforeWrites(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			r, y, _ := certificateEnvironment(t)
-			cfg, _ := r.GlobalConfig.Get()
+			cfg := getConfigSpec(t, r.Client)
 			cfg.Patches = []api.NamedPatch{{Name: tc.name, Patch: runtime.RawExtension{Raw: []byte(tc.patch)}}}
 			cfg.BoxTypes[0].Components.Controlplane.Patches = []string{tc.name}
 			if _, err := (&api.YanetConfigCustomValidator{}).ValidateCreate(ctx, &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: cfg}); err != nil {

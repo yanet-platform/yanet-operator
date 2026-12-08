@@ -84,7 +84,7 @@ func TestReconcile_EmptyNodeSelector_NoDeployments(t *testing.T) {
 }
 
 // TestReconcile_ConfigNotLoaded_Requeues verifies that when
-// YanetConfig snapshot is empty, reconcile sets Degraded condition
+// YanetConfig does not exist, reconcile sets Degraded condition
 // and requeues.
 func TestReconcile_ConfigNotLoaded_Requeues(t *testing.T) {
 	yanet := &yanetv1alpha1.Yanet{
@@ -101,7 +101,7 @@ func TestReconcile_ConfigNotLoaded_Requeues(t *testing.T) {
 		},
 	}
 	r, _ := makeReconcilerEnv(t, yanet, node)
-	// Leave GlobalConfig.Config empty to simulate config not loaded
+	// Do not create the config singleton.
 
 	// Install finalizer
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {

@@ -78,7 +78,7 @@ func (r *YanetReconciler) updateStatus(
 	if apiequality.Semantic.DeepEqual(base.Status, yanet.Status) {
 		return nil
 	}
-	if err := r.checkGlobalStop(); err != nil {
+	if err := r.checkGlobalStop(ctx); err != nil {
 		return err
 	}
 	return r.Status().Patch(ctx, yanet, client.MergeFrom(base))
@@ -88,7 +88,7 @@ func (r *YanetReconciler) updateStatus(
 // applying node workloads, then prunes orphans and publishes observations.
 func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alpha1.Yanet) (result ctrl.Result, reconcileErr error) {
 	defer func() {
-		if errors.Is(reconcileErr, errGlobalStop) || r.checkGlobalStop() != nil {
+		if errors.Is(reconcileErr, errGlobalStop) || errors.Is(r.checkGlobalStop(ctx), errGlobalStop) {
 			result, reconcileErr = ctrl.Result{}, nil
 		}
 	}()
@@ -120,11 +120,11 @@ func (r *YanetReconciler) reconcileYanet(ctx context.Context, yanet *yanetv1alph
 
 func (r *YanetReconciler) prepareInstallation(ctx context.Context, yanet *yanetv1alpha1.Yanet, logger logr.Logger) (*yanetv1alpha1.YanetConfigSpec, ctrl.Result, error) {
 	// Global stop is a strict freeze, including finalizer and deletion writes.
-	if _, err := r.GlobalConfig.Refresh(ctx, r.Client); err != nil {
-		return nil, ctrl.Result{}, fmt.Errorf("read YanetConfig before reconcile: %w", err)
+	cfg, err := readYanetConfig(ctx, r.Client)
+	if err != nil {
+		return nil, ctrl.Result{}, err
 	}
-	cfgSpec, configLoaded := r.GlobalConfig.Get()
-	if configLoaded && cfgSpec.Stop {
+	if cfg != nil && cfg.Spec.Stop {
 		logger.Info("YanetConfig.spec.stop is true, skipping reconcile")
 		return nil, ctrl.Result{}, nil
 	}
@@ -136,19 +136,19 @@ func (r *YanetReconciler) prepareInstallation(ctx context.Context, yanet *yanetv
 	}
 	installationEnabled := helpers.BoolValue(yanet.Spec.Enabled, true)
 	autoSync := helpers.BoolValue(yanet.Spec.AutoSync, false)
-	if configLoaded && !installationEnabled && autoSync {
-		if _, err := helpers.FindBoxType(&cfgSpec, yanet.Spec.BoxType); err != nil {
+	if cfg != nil && !installationEnabled && autoSync {
+		if _, err := helpers.FindBoxType(&cfg.Spec, yanet.Spec.BoxType); err != nil {
 			drainErr := r.drainExistingDeployments(ctx, yanet)
 			statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
 				setConditionsDegraded(fresh, "BoxTypeNotFound", err.Error())
-				setCertificateConditionsUnknown(fresh, cfgSpec.Certificates != nil, "BoxTypeNotFound", err.Error())
+				setCertificateConditionsUnknown(fresh, cfg.Spec.Certificates != nil, "BoxTypeNotFound", err.Error())
 			})
 			return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, errors.Join(drainErr, statusErr)
 		}
 	}
 	if !controllerutil.ContainsFinalizer(yanet, yanetFinalizer) {
 		controllerutil.AddFinalizer(yanet, yanetFinalizer)
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return nil, ctrl.Result{}, err
 		}
 		if err := r.Update(ctx, yanet); err != nil {
@@ -168,20 +168,20 @@ func (r *YanetReconciler) prepareInstallation(ctx context.Context, yanet *yanetv
 	// the CR is disabled. To fully freeze the operator's view of a
 	// CR — keep existing Deployments untouched, including any hand
 	// edits — use spec.autoSync=false instead.
-	if !configLoaded {
-		logger.Info("YanetConfig snapshot is empty; requeue")
-		if r.Recorder != nil && r.checkGlobalStop() == nil {
+	if cfg == nil {
+		logger.Info("YanetConfig singleton does not exist; requeue")
+		if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 			r.Recorder.Eventf(yanet, nil, corev1.EventTypeWarning, "ConfigNotLoaded", "Reconcile",
-				"YanetConfig snapshot is empty; reconcile is paused")
+				"YanetConfig singleton does not exist; reconcile is paused")
 		}
 		if uerr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
-			setConditionsDegraded(fresh, "ConfigNotLoaded", "YanetConfig snapshot is empty")
+			setConditionsDegraded(fresh, "ConfigNotLoaded", "YanetConfig singleton does not exist")
 		}); uerr != nil {
 			logger.Info("status update failed (continuing)", "error", uerr)
 		}
 		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	return &cfgSpec, ctrl.Result{}, nil
+	return &cfg.Spec, ctrl.Result{}, nil
 }
 
 type installationPlan struct {
@@ -208,7 +208,7 @@ func (r *YanetReconciler) resolveInstallation(ctx context.Context, yanet *yanetv
 	box, err := helpers.FindBoxType(cfg, yanet.Spec.BoxType)
 	if err != nil {
 		logger.Error(err, "boxType resolution failed")
-		if r.Recorder != nil && r.checkGlobalStop() == nil {
+		if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 			r.Recorder.Eventf(yanet, nil, corev1.EventTypeWarning, "BoxTypeNotFound", "Reconcile",
 				"boxType %q not found in YanetConfig: %v", yanet.Spec.BoxType, err)
 		}
@@ -227,7 +227,7 @@ func (r *YanetReconciler) resolveInstallation(ctx context.Context, yanet *yanetv
 	)
 	if overrideErr != nil {
 		logger.Error(overrideErr, "component override validation failed")
-		if r.Recorder != nil && r.checkGlobalStop() == nil {
+		if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 			r.Recorder.Eventf(
 				yanet,
 				nil,
@@ -249,7 +249,7 @@ func (r *YanetReconciler) resolveInstallation(ctx context.Context, yanet *yanetv
 	wired, err := helpers.EnabledComponentsForBox(cfg, yanet.Spec.BoxType)
 	if err != nil {
 		logger.Error(err, "could not enumerate boxType components")
-		if r.Recorder != nil && r.checkGlobalStop() == nil {
+		if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 			r.Recorder.Eventf(yanet, nil, corev1.EventTypeWarning, "BoxTypeInvalid", "Reconcile",
 				"boxType %q has invalid components: %v", yanet.Spec.BoxType, err)
 		}
@@ -285,7 +285,7 @@ func (r *YanetReconciler) resolveInstallation(ctx context.Context, yanet *yanetv
 	if preflightErr == nil {
 		if conflictErr := r.validateExclusiveNodes(ctx, yanet, nodes); conflictErr != nil {
 			logger.Error(conflictErr, "node selection conflict")
-			if r.Recorder != nil && r.checkGlobalStop() == nil {
+			if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 				r.Recorder.Eventf(yanet, nil, corev1.EventTypeWarning, "NodeSelectionConflict", "Reconcile", "%v", conflictErr)
 			}
 			statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
@@ -309,7 +309,7 @@ func (r *YanetReconciler) resolveInstallation(ctx context.Context, yanet *yanetv
 	}
 	if preflightErr != nil {
 		logger.Error(preflightErr, "resource preflight failed")
-		if r.Recorder != nil && r.checkGlobalStop() == nil {
+		if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 			r.Recorder.Eventf(yanet, nil, corev1.EventTypeWarning, "ResourcePreflightFailed", "Reconcile", "%v", preflightErr)
 		}
 		statusErr := r.updateStatus(ctx, yanet, func(fresh *yanetv1alpha1.Yanet) {
@@ -541,7 +541,7 @@ func (r *YanetReconciler) applyNodeComponents(ctx context.Context, yanet *yanetv
 				progress.syncWaiting = true
 			}
 			if requeue > 0 {
-				if r.Recorder != nil && r.checkGlobalStop() == nil {
+				if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 					r.Recorder.Eventf(yanet, nil, corev1.EventTypeNormal, "UpdateThrottled", "Update",
 						"Deployment %s waiting %s for UpdateWindow on node %s",
 						d.Name, requeue.String(), node.Name)
@@ -603,7 +603,7 @@ func (r *YanetReconciler) finishInstallation(ctx context.Context, yanet *yanetv1
 		nodesStatus[nodeName] = ns
 	}
 	yanetOrphansPruned.WithLabelValues(yanet.Name, yanet.Namespace).Add(float64(pruned.Deleted))
-	if pruned.Deleted > 0 && r.Recorder != nil && r.checkGlobalStop() == nil {
+	if pruned.Deleted > 0 && r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 		r.Recorder.Eventf(yanet, nil, corev1.EventTypeNormal, "OrphanPruned", "Cleanup",
 			"Requested deletion of %d orphan resources no longer in desired set", pruned.Deleted)
 	}
@@ -847,7 +847,7 @@ func (r *YanetReconciler) handleYanetDeletion(
 		return ctrl.Result{}, nil
 	}
 	logger.Info("Yanet is being deleted, running cleanup")
-	if r.Recorder != nil && r.checkGlobalStop() == nil {
+	if r.Recorder != nil && r.checkGlobalStop(ctx) == nil {
 		r.Recorder.Eventf(yanet, nil, corev1.EventTypeNormal, "Cleanup", "Finalize",
 			"Running cleanup before deletion")
 	}
@@ -871,7 +871,7 @@ func (r *YanetReconciler) handleYanetDeletion(
 		}
 	}
 	controllerutil.RemoveFinalizer(yanet, yanetFinalizer)
-	if err := r.checkGlobalStop(); err != nil {
+	if err := r.checkGlobalStop(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.Update(ctx, yanet); err != nil {
@@ -884,17 +884,8 @@ func (r *YanetReconciler) handleYanetDeletion(
 	return ctrl.Result{}, nil
 }
 
-var errGlobalStop = errors.New("YanetConfig.spec.stop is true")
-
-// checkGlobalStop rechecks the kill switch immediately before a write, not
-// only when rendering begins. Do not hold the snapshot lock across API calls:
-// the config watcher must remain able to publish a stop while a call is blocked.
-// An API request already in flight cannot be withdrawn by this guard.
-func (r *YanetReconciler) checkGlobalStop() error {
-	if r.GlobalConfig.Stopped() {
-		return errGlobalStop
-	}
-	return nil
+func (r *YanetReconciler) checkGlobalStop(ctx context.Context) error {
+	return checkGlobalStop(ctx, r.Client)
 }
 
 // listNodesForYanet lists the nodes that match Yanet.spec.nodeSelector.
@@ -1273,11 +1264,11 @@ func (r *YanetReconciler) applyInlineConfigMaps(
 			for i, ref := range cm.OwnerReferences {
 				if ref.Controller != nil && *ref.Controller {
 					cm.OwnerReferences[i] = owner
-					return r.checkGlobalStop()
+					return r.checkGlobalStop(ctx)
 				}
 			}
 			cm.OwnerReferences = append(cm.OwnerReferences, owner)
-			return r.checkGlobalStop()
+			return r.checkGlobalStop(ctx)
 		})
 		if err != nil {
 			return nil, false, fmt.Errorf("configmap %s/%s: %w", buildCtx.Namespace, name, err)
@@ -1309,7 +1300,7 @@ func (r *YanetReconciler) applyDeployment(
 			return "out-of-sync (missing)", 0, nil
 		}
 		mergeManagedMeta(&desired.ObjectMeta, desired.ObjectMeta.DeepCopy())
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return "sync-waiting", 0, err
 		}
 		if err := r.Client.Create(ctx, desired); err != nil {
@@ -1365,7 +1356,7 @@ func (r *YanetReconciler) applyDeployment(
 			state = "sync-waiting"
 			return nil
 		}
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return err
 		}
 		if err := r.Client.Update(ctx, candidate); err != nil {
@@ -1399,7 +1390,7 @@ func (r *YanetReconciler) desiredDeploymentUpdate(
 	if !deploymentUpdateChanged(existing, candidate) {
 		return candidate, false, nil
 	}
-	if err := r.checkGlobalStop(); err != nil {
+	if err := r.checkGlobalStop(ctx); err != nil {
 		return nil, false, err
 	}
 	// client-go's scheme does not install API-server defaults. Normalize via

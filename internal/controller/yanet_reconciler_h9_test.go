@@ -25,7 +25,6 @@ import (
 	"time"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -203,8 +202,7 @@ func TestReconcileYanet_PruneFailureReturnsErrorAndDegrades(t *testing.T) {
 		}).
 		Build()
 	r := &YanetReconciler{
-		Client:       cl,
-		GlobalConfig: &configsnapshot.Store{},
+		Client: cl,
 	}
 	setConfig(t, cl, minimalConfig())
 

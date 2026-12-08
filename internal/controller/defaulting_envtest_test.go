@@ -26,7 +26,6 @@ import (
 	"time"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -175,9 +174,8 @@ func TestAPIServerDefaulting(t *testing.T) {
 			t.Fatal("NUMA boundary requests changed stored config")
 		}
 	})
-	snapshot := &configsnapshot.Store{}
-	r := &YanetReconciler{Client: c, GlobalConfig: snapshot}
-	cr := &YanetConfigReconciler{Client: c, APIReader: apiClient, Scheme: scheme, GlobalConfig: snapshot}
+	r := &YanetReconciler{Client: c}
+	cr := &YanetConfigReconciler{Client: c, APIReader: apiClient, Scheme: scheme}
 	reconcileConfig := func(t *testing.T) {
 		t.Helper()
 		if _, err := cr.Reconcile(testContext, ctrl.Request{}); err != nil {
@@ -285,7 +283,7 @@ func TestAPIServerDefaulting(t *testing.T) {
 		}
 	})
 	t.Run("no-throttle", func(t *testing.T) {
-		spec, _ := snapshot.Get()
+		spec := getConfigSpec(t, apiClient)
 		spec.UpdateWindow = 3600
 		setConfig(t, apiClient, spec)
 		r.lock.Lock()
@@ -326,7 +324,7 @@ func TestAPIServerDefaulting(t *testing.T) {
 		if c.writes != 0 {
 			t.Errorf("autosync-off persisted %d updates", c.writes)
 		}
-		spec, _ := snapshot.Get()
+		spec := getConfigSpec(t, apiClient)
 		spec.Components.Controlplane.Image.Tag = "v2"
 		setConfig(t, apiClient, spec)
 		reconcile(t)

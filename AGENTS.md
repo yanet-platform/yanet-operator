@@ -45,7 +45,7 @@ must not be renamed when changing the operator API.
 | `cmd/main.go` | Scheme, manager, two controllers and two validators |
 | `internal/controller/yanet_controller.go` | Installation watch/reconcile entry point |
 | `internal/controller/yanet_reconciler.go` | Preflight, apply, status and cleanup |
-| `internal/controller/yanetconfig_controller.go` | Shared palette snapshot |
+| `internal/controller/yanetconfig_controller.go` | Palette reads and shared Service reconcile |
 | `internal/controller/shared_services.go` | Shared Service lifecycle |
 | `internal/helpers/resolve.go` | Resolve palette, box wiring and overrides |
 | `internal/manifests/` | Build, compose, patch and validate Kubernetes resources |
@@ -86,12 +86,12 @@ References: [Go Test Comments](https://go.dev/wiki/TestComments),
 
 ## Architecture invariants
 
-### Snapshot and ownership
+### Palette and ownership
 
-Both reconcilers share one `*configsnapshot.Store`. Readers receive deep copies.
-Config watch mapping only enqueues installations, which refresh the snapshot
-before rendering. The store orders publications without locking across API reads,
-so an older read cannot replace a newer stop flag.
+Both reconcilers read the singleton from the manager's informer cache. Each
+plan uses its own copy. Config watch mapping only enqueues installations.
+Write guards re-read the flag from the cache so an old plan cannot overwrite
+it and cache updates do not depend on either controller becoming idle.
 
 An installation owns its Deployments/ConfigMaps. `YanetConfig/config` owns shared
 Services. Ownership checks include the controller reference, kind, group and UID;

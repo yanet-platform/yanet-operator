@@ -37,7 +37,7 @@ func (r *YanetReconciler) applyCertificates(ctx context.Context, yanet *api.Yane
 				if !autoSync {
 					return nil
 				}
-				if stopErr := r.checkGlobalStop(); stopErr != nil {
+				if stopErr := r.checkGlobalStop(ctx); stopErr != nil {
 					return stopErr
 				}
 				return r.Create(ctx, desired.DeepCopy())
@@ -66,7 +66,7 @@ func (r *YanetReconciler) applyCertificates(ctx context.Context, yanet *api.Yane
 					return nil
 				}
 				existing.Object["spec"] = desired.DeepCopy().Object["spec"]
-				if stopErr := r.checkGlobalStop(); stopErr != nil {
+				if stopErr := r.checkGlobalStop(ctx); stopErr != nil {
 					return stopErr
 				}
 				return r.Update(ctx, existing)
@@ -201,7 +201,7 @@ func (r *YanetReconciler) drainCredentialWorkload(ctx context.Context, desired *
 		}
 		zero := int32(0)
 		existing.Spec.Replicas = &zero
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return err
 		}
 		return r.Update(ctx, existing)

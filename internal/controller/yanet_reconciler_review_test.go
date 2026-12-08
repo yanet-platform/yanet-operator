@@ -230,7 +230,7 @@ func TestReconcileReview_StopObservedDuringWrites(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			testContext := context.Background()
 			yanet := reviewYanet()
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
+			r, cl := makeReconcilerEnv(t, yanet, reviewNode())
 			palette := minimalConfig()
 			setConfig(t, r.Client, palette)
 			if phase != "create" {
@@ -248,37 +248,37 @@ func TestReconcileReview_StopObservedDuringWrites(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			stop := func() {
+			stop := func(c client.Client) {
 				palette.Stop = true
-				snapshot.Set(palette)
+				setConfig(t, c, palette)
 			}
 			writes := 0
-			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			r.Client = interceptor.NewClient(cl, interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					writes++
 					err := c.Create(ctx, obj, opts...)
-					stop()
+					stop(c)
 					return err
 				},
 				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 					writes++
 					if phase == "update-retry" {
-						stop()
+						stop(c)
 						return apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "deployments"}, obj.GetName(), errors.New("concurrent update"))
 					}
 					err := c.Update(ctx, obj, opts...)
-					stop()
+					stop(c)
 					return err
 				},
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					writes++
 					err := c.Delete(ctx, obj, opts...)
-					stop()
+					stop(c)
 					return err
 				},
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					if _, ok := list.(*corev1.PodList); ok && phase == "status" {
-						stop()
+						stop(c)
 						return errors.New("pod observation failed")
 					}
 					return c.List(ctx, list, opts...)
@@ -507,15 +507,15 @@ func TestReconcileReview_RunningPodKeepsInlineConfig(t *testing.T) {
 
 func TestReconcileReview_RenderingDoesNotMutateSnapshot(t *testing.T) {
 	yanet := reviewYanet()
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode())
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode())
 	palette := sidecarConfig()
 	setConfig(t, r.Client, palette)
 	before := palette.DeepCopy()
 	if _, err := reviewReconcile(context.Background(), r, yanet); err != nil {
 		t.Fatal(err)
 	}
-	if after, _ := snapshot.Get(); !reflect.DeepEqual(before, &after) {
-		t.Fatal("rendering or applying workloads mutated the shared snapshot")
+	if after := getConfigSpec(t, r.Client); !reflect.DeepEqual(before, &after) {
+		t.Fatal("rendering or applying workloads changed the palette")
 	}
 }
 

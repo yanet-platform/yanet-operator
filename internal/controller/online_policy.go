@@ -141,7 +141,7 @@ func (r *YanetReconciler) applyOnlinePolicy(ctx context.Context, y *api.Yanet, n
 		if !autoSync {
 			return nil
 		}
-		if err := r.checkGlobalStop(); err != nil {
+		if err := r.checkGlobalStop(ctx); err != nil {
 			return err
 		}
 		if !found {

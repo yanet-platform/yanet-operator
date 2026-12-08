@@ -23,7 +23,6 @@ import (
 	"testing"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/helpers"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
@@ -57,8 +56,8 @@ func testScheme(t *testing.T) *runtime.Scheme {
 }
 
 // makeReconcilerEnv wires a YanetReconciler against a fake client and
-// returns it together with its initially empty snapshot store.
-func makeReconcilerEnv(t *testing.T, objs ...client.Object) (*YanetReconciler, *configsnapshot.Store) {
+// returns it together with the underlying client, for tests that intercept calls.
+func makeReconcilerEnv(t *testing.T, objs ...client.Object) (*YanetReconciler, client.WithWatch) {
 	t.Helper()
 	s := testScheme(t)
 	cl := fake.NewClientBuilder().
@@ -67,13 +66,16 @@ func makeReconcilerEnv(t *testing.T, objs ...client.Object) (*YanetReconciler, *
 		// Status subresource so reconciler.Status().Update works.
 		WithStatusSubresource(&yanetv1alpha1.Yanet{}).
 		Build()
+	return &YanetReconciler{Client: cl}, cl
+}
 
-	cfg := &configsnapshot.Store{}
-	r := &YanetReconciler{
-		Client:       cl,
-		GlobalConfig: cfg,
+func getConfigSpec(t *testing.T, reader client.Reader) yanetv1alpha1.YanetConfigSpec {
+	t.Helper()
+	cfg := &yanetv1alpha1.YanetConfig{}
+	if err := reader.Get(t.Context(), client.ObjectKey{Name: yanetv1alpha1.YanetConfigName}, cfg); err != nil {
+		t.Fatalf("get YanetConfig: %v", err)
 	}
-	return r, cfg
+	return cfg.Spec
 }
 
 func setConfig(t *testing.T, c client.Client, spec yanetv1alpha1.YanetConfigSpec) {
@@ -208,7 +210,7 @@ func TestReconcileHugepagesFromNodeAllocatable(t *testing.T) {
 			Allocatable: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("8Gi")},
 		},
 	}
-	reconciler, snapshot := makeReconcilerEnv(t, installation, node)
+	reconciler, _ := makeReconcilerEnv(t, installation, node)
 	palette := minimalConfig()
 	palette.Components.Dataplane.Hugepages = &yanetv1alpha1.Hugepages{Size: "2Mi"}
 	setConfig(t, reconciler.Client, palette)
@@ -236,7 +238,7 @@ func TestReconcileHugepagesFromNodeAllocatable(t *testing.T) {
 				t.Fatalf("%s hugepages = %s, want allocatable %s, not capacity 16Gi", kind, got.String(), wanted)
 			}
 		}
-		if after, _ := snapshot.Get(); after.Components.Dataplane.Hugepages.Count != 0 {
+		if after := getConfigSpec(t, reconciler.Client); after.Components.Dataplane.Hugepages.Count != 0 {
 			t.Fatal("reconcile published a node-specific count into shared configuration")
 		}
 	}
@@ -590,7 +592,7 @@ func TestReconcile_Disabled_ScalesToZero(t *testing.T) {
 	}
 }
 
-func TestReconcile_GlobalStopLoadedFromAPIBeforeSnapshot(t *testing.T) {
+func TestReconcile_GlobalStopOnFirstReconcile(t *testing.T) {
 	yanet := &yanetv1alpha1.Yanet{
 		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
 		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
@@ -604,14 +606,14 @@ func TestReconcile_GlobalStopLoadedFromAPIBeforeSnapshot(t *testing.T) {
 
 	res, err := r.reconcileYanet(context.Background(), yanet)
 	if err != nil || res != (ctrl.Result{}) {
-		t.Fatalf("persisted global stop must short-circuit before snapshot startup: %+v %v", res, err)
+		t.Fatalf("persisted global stop must short-circuit on the first reconcile: %+v %v", res, err)
 	}
 	got := &yanetv1alpha1.Yanet{}
 	if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(yanet), got); err != nil {
 		t.Fatalf("get Yanet: %v", err)
 	}
 	if controllerutil.ContainsFinalizer(got, yanetFinalizer) {
-		t.Fatal("persisted global stop must prevent finalizer installation before snapshot startup")
+		t.Fatal("persisted global stop must prevent finalizer installation on startup")
 	}
 }
 
@@ -662,7 +664,7 @@ func TestReconcile_AutoSyncOff_OutOfSync(t *testing.T) {
 	setConfig(t, r.Client, minimalConfig())
 
 	// First reconcile installs the finalizer; second one runs
-	// the actual reconciliation against the populated snapshot.
+	// the actual reconciliation against the populated palette.
 	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
 		t.Fatalf("finalizer install: %v", err)
 	}

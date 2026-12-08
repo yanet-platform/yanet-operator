@@ -51,7 +51,7 @@ func TestOnlinePolicyWriterWaitsForOwnedProjection(t *testing.T) {
 
 func TestOnlinePolicyDisabledDrainPreservesConsumerTemplate(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	cfg, _ := r.GlobalConfig.Get()
+	cfg := getConfigSpec(t, r.Client)
 	convergeOnlinePolicy(t, r, y)
 	before := certificateWorkload(t, r, "controlplane")
 	if len(manifests.OnlinePolicyTargets(before)) != 1 {
@@ -133,18 +133,17 @@ func createReviewSSHTrust(t *testing.T, r *YanetReconciler, y *api.Yanet) *corev
 	if err := r.Create(t.Context(), cm); err != nil {
 		t.Fatal(err)
 	}
-	cfg, _ := r.GlobalConfig.Get()
+	cfg := getConfigSpec(t, r.Client)
 	cfg.Certificates.SSHTrustBundle = &corev1.ConfigMapKeySelector{
 		LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}, Key: "ssh-ca.pub",
 	}
 	publishCertificateConfig(t, r, cfg)
-	r.GlobalConfig.Set(cfg)
 	return cm
 }
 
 func TestOnlinePolicyDeliveryNameReservedForSidecars(t *testing.T) {
 	r, _, _ := certificateEnvironment(t)
-	cfg, _ := r.GlobalConfig.Get()
+	cfg := getConfigSpec(t, r.Client)
 	cfg.Patches = nil
 	cfg.Components.Dataplane.Sidecars = []api.SidecarSpec{{Name: "policy-delivery", Image: api.ImageRef{Name: "demo", Tag: "v1"}}}
 	cfg.BoxTypes[0].Components.Dataplane.Sidecars = map[string]api.BoxDataplaneSidecar{"policy-delivery": {}}
@@ -157,7 +156,7 @@ func TestOnlinePolicyDeliveryNameReservedForSidecars(t *testing.T) {
 
 func TestOnlinePolicyCredentialMountCannotShadowPolicy(t *testing.T) {
 	r, y, _ := certificateEnvironment(t)
-	cfg, _ := r.GlobalConfig.Get()
+	cfg := getConfigSpec(t, r.Client)
 	certs := cfg.Certificates
 	certs.Profiles = append(certs.Profiles, api.CertificateProfile{
 		Name: "client", Component: "controlplane", Container: "controlplane",
@@ -221,7 +220,7 @@ func TestOnlinePolicyExclusivityUsesLiveNodeLabels(t *testing.T) {
 
 func TestOnlinePolicyServerToggleKeepsExistingGatewaySpec(t *testing.T) {
 	r, y, node := certificateEnvironment(t)
-	cfg, _ := r.GlobalConfig.Get()
+	cfg := getConfigSpec(t, r.Client)
 	cfg.Components.Operators = []api.OperatorSpec{{Name: "peer", Containers: []api.OperatorContainer{
 		{Name: "peer", Image: api.ImageRef{Name: "peer", Tag: "v1"}},
 	}}}
@@ -271,7 +270,7 @@ func TestOnlinePolicyPauseKeepsProjection(t *testing.T) {
 	for _, mode := range []string{"stop", "report-only", "disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			r, y, node := certificateEnvironment(t)
-			cfg, _ := r.GlobalConfig.Get()
+			cfg := getConfigSpec(t, r.Client)
 			convergeOnlinePolicy(t, r, y)
 			projection, _ := readPolicyConfigMap(t, r, y, node)
 			writer := certificateWorkload(t, r, manifests.PolicyDeliveryComponent)
@@ -324,7 +323,7 @@ func TestOnlinePolicyProjectsExactSSHBinaryDataAndRemoval(t *testing.T) {
 	if err := r.Update(t.Context(), source); err != nil {
 		t.Fatal(err)
 	}
-	cfg, _ := r.GlobalConfig.Get()
+	cfg := getConfigSpec(t, r.Client)
 	convergeOnlinePolicy(t, r, y)
 	_, initial := readPolicyConfigMap(t, r, y, node)
 	if !bytes.Equal(initial.SSHTrust, expected) {
@@ -387,7 +386,7 @@ func TestOnlinePolicyUpdatesWithoutDeploymentWritesOrCertificateReadiness(t *tes
 	if err := r.Create(t.Context(), other); err != nil {
 		t.Fatal(err)
 	}
-	cfg, _ := r.GlobalConfig.Get()
+	cfg := getConfigSpec(t, r.Client)
 	numa := int32(2)
 	cfg.Components.Controlplane.Numa = &numa
 	cfg.UpdateWindow = 1800

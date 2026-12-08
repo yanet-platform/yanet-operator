@@ -216,12 +216,12 @@ func TestOperatorPlacementColocation(t *testing.T) {
 	testContext := context.Background()
 	yanet := reviewYanet()
 	config := &yanetv1alpha1.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: "config", UID: "config-owner"}, Spec: colocatedConfig(t)}
-	r, snapshot := makeReconcilerEnv(t, yanet, reviewNode(), config)
-	shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
+	r, _ := makeReconcilerEnv(t, yanet, reviewNode(), config)
+	shared := &YanetConfigReconciler{Client: r.Client}
 	if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 		t.Fatal(err)
 	}
-	palette, _ := snapshot.Get()
+	palette := getConfigSpec(t, r.Client)
 	before := palette.DeepCopy()
 	if _, err := reviewReconcile(testContext, r, yanet); err != nil {
 		t.Fatal(err)
@@ -281,8 +281,8 @@ func TestOperatorPlacementColocation(t *testing.T) {
 			}
 		}
 	}
-	if after, _ := snapshot.Get(); !reflect.DeepEqual(before, &after) {
-		t.Fatal("composition mutated the config snapshot")
+	if after := getConfigSpec(t, r.Client); !reflect.DeepEqual(before, &after) {
+		t.Fatal("composition changed the palette")
 	}
 
 	// Disable the role, retaining its Service and port slot. A dataplane patch

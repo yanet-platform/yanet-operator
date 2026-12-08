@@ -33,7 +33,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 )
 
@@ -43,9 +42,6 @@ type YanetReconciler struct {
 	// APIReader verifies the source of policy revisions without cache ordering assumptions.
 	APIReader client.Reader
 	Recorder  events.EventRecorder
-	// GlobalConfig is the in-memory v1alpha1 YanetConfig snapshot
-	// maintained by YanetConfigReconciler.
-	GlobalConfig *configsnapshot.Store
 	// ManageCertificates opts into watching the optional cert-manager v1 API.
 	ManageCertificates bool
 
@@ -129,7 +125,7 @@ func (r *YanetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 //   - corev1.Node (mapped to Yanet via nodeSelector)
 //   - appsv1.Deployment and corev1.ConfigMap (Owns)
 //   - corev1.Pod (mapped by manifests.LabelYanet to enqueue the
-//     owning Yanet when a managed Pod changes phase or loses its label)
+//     owning Yanet when a managed Pod changes status or loses its label)
 func (r *YanetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.APIReader = mgr.GetAPIReader()
 	builder := ctrl.NewControllerManagedBy(mgr).
@@ -149,11 +145,16 @@ func (r *YanetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // SSH bundles are externally provisioned, not necessarily owned by a Yanet.
-// Filter by the in-memory reference before any API inventory, then fan out only
+// Filter by the cached reference before any API inventory, then fan out only
 // within the source namespace (ConfigMapKeySelector is namespace-local).
 func (r *YanetReconciler) mapSSHTrustToYanets(ctx context.Context, obj client.Object) []ctrl.Request {
-	config, loaded := r.GlobalConfig.Get()
-	if !loaded || config.Certificates == nil || config.Certificates.SSHTrustBundle == nil || obj.GetName() != config.Certificates.SSHTrustBundle.Name {
+	// This mapper reads the trust-bundle reference without modifying the palette.
+	config, err := readYanetConfig(ctx, r.Client, client.UnsafeDisableDeepCopy)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "failed to read the SSH trust bundle reference")
+		return nil
+	}
+	if config == nil || config.Spec.Certificates == nil || config.Spec.Certificates.SSHTrustBundle == nil || obj.GetName() != config.Spec.Certificates.SSHTrustBundle.Name {
 		return nil
 	}
 	list := &yanetv1alpha1.YanetList{}
@@ -171,7 +172,7 @@ func (r *YanetReconciler) mapSSHTrustToYanets(ctx context.Context, obj client.Ob
 // mapConfigToYanets enqueues all Yanet CRs whenever the
 // YanetConfig object changes. This is required so that component
 // spec changes (e.g. hugepages count/size) trigger a re-reconcile of
-// all installations that depend on the config snapshot.
+// all installations that depend on the palette.
 func (r *YanetReconciler) mapConfigToYanets(ctx context.Context, _ client.Object) []ctrl.Request {
 	list := &yanetv1alpha1.YanetList{}
 	if err := r.Client.List(ctx, list); err != nil {
@@ -207,7 +208,7 @@ func (r *YanetReconciler) mapNodeToYanets(ctx context.Context, obj client.Object
 }
 
 // mapPodToYanet enqueues the owning Yanet when a managed Pod
-// changes phase. The Yanet name is read from the Pod's
+// changes. The Yanet name is read from the Pod's
 // "yanet.yanet-platform.io/yanet" label set by the builder.
 func (r *YanetReconciler) mapPodToYanet(_ context.Context, obj client.Object) []ctrl.Request {
 	pod, ok := obj.(*corev1.Pod)

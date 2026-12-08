@@ -85,8 +85,8 @@ func TestOperatorPlacementServiceCutoverWaitsForScopeDrain(t *testing.T) {
 				healthy.Namespace = "healthy"
 				otherInstallation := second.DeepCopy()
 				otherInstallation.Name, otherInstallation.Spec.BoxType = "other", "other"
-				r, snapshot := makeReconcilerEnv(t, yanet, second, healthy, otherInstallation, reviewNode(), config)
-				shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
+				r, _ := makeReconcilerEnv(t, yanet, second, healthy, otherInstallation, reviewNode(), config)
+				shared := &YanetConfigReconciler{Client: r.Client}
 				if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 					t.Fatal(err)
 				}
@@ -134,10 +134,6 @@ func TestOperatorPlacementServiceCutoverWaitsForScopeDrain(t *testing.T) {
 				if other.Spec.Selector[manifests.LabelComponent] == before.Spec.Selector[manifests.LabelComponent] {
 					t.Fatal("a drained box in the same namespace must not be blocked")
 				}
-				palette, _ := snapshot.Get()
-				if !reflect.DeepEqual(palette.Components.Dataplane.Sidecars, config.Spec.Components.Dataplane.Sidecars) {
-					t.Fatal("Service gate blocked publication of the new config snapshot")
-				}
 				if _, err := reviewReconcile(testContext, r, yanet); err == nil {
 					t.Fatal("workload transition must still require explicit drain")
 				}
@@ -149,7 +145,7 @@ func TestOperatorPlacementServiceCutoverWaitsForScopeDrain(t *testing.T) {
 					t.Fatal(err)
 				}
 				if _, err := reviewReconcile(testContext, r, yanet); err != nil {
-					t.Fatalf("new snapshot must allow zero-replica drain despite the Service gate: %v", err)
+					t.Fatalf("new palette must allow zero-replica drain despite the Service gate: %v", err)
 				}
 				if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 					t.Fatalf("drained scope must permit Service cutover: %v", err)
@@ -173,8 +169,8 @@ func TestOperatorPlacementServiceCutoverResidualProducers(t *testing.T) {
 			yanet := reviewYanet()
 			config := &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: "config", UID: "config-owner"}, Spec: colocatedConfig(t)}
 			setMonitorPlacement(config, false)
-			r, snapshot := makeReconcilerEnv(t, yanet, reviewNode(), config)
-			shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
+			r, _ := makeReconcilerEnv(t, yanet, reviewNode(), config)
+			shared := &YanetConfigReconciler{Client: r.Client}
 			if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 				t.Fatal(err)
 			}
@@ -227,8 +223,8 @@ func TestOperatorPlacementServiceCutoverListFailure(t *testing.T) {
 			setMonitorPlacement(config, false)
 			healthy := yanet.DeepCopy()
 			healthy.Namespace = "healthy"
-			r, snapshot := makeReconcilerEnv(t, yanet, healthy, config)
-			shared := &YanetConfigReconciler{Client: r.Client, GlobalConfig: snapshot}
+			r, _ := makeReconcilerEnv(t, yanet, healthy, config)
+			shared := &YanetConfigReconciler{Client: r.Client}
 			if _, err := shared.Reconcile(testContext, ctrl.Request{}); err != nil {
 				t.Fatal(err)
 			}

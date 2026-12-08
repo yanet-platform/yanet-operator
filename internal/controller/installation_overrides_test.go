@@ -23,7 +23,7 @@ func TestReconcileInstallationOverridesAfterPatches(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: y.Spec.NodeSelector}, Status: corev1.NodeStatus{
 		Allocatable: corev1.ResourceList{"hugepages-2Mi": resource.MustParse("8Gi")},
 	}}
-	r, snapshot := makeReconcilerEnv(t, y, node)
+	r, _ := makeReconcilerEnv(t, y, node)
 	palette := minimalConfig()
 	palette.Images.Tag = "v1"
 	palette.Components.Dataplane.Hugepages = &api.Hugepages{Size: "1Gi", Count: 4}
@@ -55,7 +55,7 @@ func TestReconcileInstallationOverridesAfterPatches(t *testing.T) {
 			t.Fatalf("installation disable lost for %s", d.Name)
 		}
 	}
-	if after, _ := snapshot.Get(); after.Components.Dataplane.Hugepages.Count != 4 {
+	if after := getConfigSpec(t, r.Client); after.Components.Dataplane.Hugepages.Count != 4 {
 		t.Fatal("reconcile mutated shared hugepages")
 	}
 	if deployment.Labels[manifests.LabelNode] != node.Name {

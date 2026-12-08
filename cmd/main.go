@@ -37,7 +37,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 	"github.com/yanet-platform/yanet-operator/internal/controller"
 	"github.com/yanet-platform/yanet-operator/internal/credentials"
 	"github.com/yanet-platform/yanet-operator/internal/events"
@@ -155,21 +154,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Both controllers share the cluster-wide component palette snapshot.
-	globalConfig := &configsnapshot.Store{}
 	if err = (&controller.YanetReconciler{
 		Client:             mgr.GetClient(),
 		Recorder:           events.NewRecorderFor(mgr, "yanet-controller"),
-		GlobalConfig:       globalConfig,
 		ManageCertificates: manageCertificates,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Yanet")
 		os.Exit(1)
 	}
 	if err = (&controller.YanetConfigReconciler{
-		Client:       mgr.GetClient(),
-		Scheme:       mgr.GetScheme(),
-		GlobalConfig: globalConfig,
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "YanetConfig")
 		os.Exit(1)

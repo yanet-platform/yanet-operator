@@ -18,8 +18,11 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -29,16 +32,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
-	"github.com/yanet-platform/yanet-operator/internal/configsnapshot"
 )
 
-// YanetConfigReconciler watches v1alpha1.YanetConfig and keeps an
-// in-memory deep-copy of the latest seen Spec in GlobalConfig.
+// YanetConfigReconciler owns shared Services declared by the singleton palette.
 type YanetConfigReconciler struct {
 	client.Client
-	APIReader    client.Reader
-	Scheme       *runtime.Scheme
-	GlobalConfig *configsnapshot.Store
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
 }
 
 //+kubebuilder:rbac:groups=yanet.yanet-platform.io,resources=yanetconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -47,35 +47,59 @@ type YanetConfigReconciler struct {
 //+kubebuilder:rbac:groups=yanet.yanet-platform.io,resources=yanets,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 
-// Reconcile updates the singleton in-memory snapshot whenever the
-// cluster-scoped YanetConfig changes.
+// Reconcile reconciles Services against the cluster-scoped palette.
 func (r *YanetConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("yanetconfig", req.NamespacedName)
 
-	cfg, err := r.GlobalConfig.Refresh(ctx, r.Client)
+	cfg, err := readYanetConfig(ctx, r.Client)
 	if err != nil {
-		logger.Error(err, "failed to refresh YanetConfig snapshot")
 		return ctrl.Result{}, err
 	}
 	if cfg == nil {
-		logger.Info("YanetConfig snapshot cleared; singleton does not exist")
 		return ctrl.Result{}, nil
 	}
 
-	logger.V(1).Info("YanetConfig snapshot updated",
-		"boxTypes", len(cfg.Spec.BoxTypes),
-		"patches", len(cfg.Spec.Patches),
-		"operators", len(cfg.Spec.Components.Operators),
-	)
 	if cfg.Spec.Stop {
 		logger.Info("YanetConfig.spec.stop is true, skipping shared Service reconcile")
 		return ctrl.Result{}, nil
 	}
 	if err := r.reconcileSharedServices(ctx, cfg, logger); err != nil {
+		if errors.Is(err, errGlobalStop) {
+			return ctrl.Result{}, nil
+		}
 		logger.Error(err, "failed to reconcile shared Services")
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+func readYanetConfig(ctx context.Context, reader client.Reader, opts ...client.GetOption) (*yanetv1alpha1.YanetConfig, error) {
+	cfg := &yanetv1alpha1.YanetConfig{}
+	err := reader.Get(ctx, client.ObjectKey{Name: yanetv1alpha1.YanetConfigName}, cfg, opts...)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read YanetConfig/%s: %w", yanetv1alpha1.YanetConfigName, err)
+	}
+	return cfg, nil
+}
+
+var errGlobalStop = errors.New("YanetConfig.spec.stop is true")
+
+// checkGlobalStop reads the manager's informer cache at each write boundary.
+// A stale reconcile cannot republish its old flag, and cache updates do not
+// wait for either worker to finish. A request already in flight is unaffected.
+func checkGlobalStop(ctx context.Context, reader client.Reader) error {
+	// Only read the flag: copying the palette at every write is unnecessary.
+	cfg, err := readYanetConfig(ctx, reader, client.UnsafeDisableDeepCopy)
+	if err != nil {
+		return err
+	}
+	if cfg != nil && cfg.Spec.Stop {
+		return errGlobalStop
+	}
+	return nil
 }
 
 // SetupWithManager wires the controller to watch v1alpha1.YanetConfig.
