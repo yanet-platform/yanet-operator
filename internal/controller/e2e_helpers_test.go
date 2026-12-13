@@ -24,7 +24,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
@@ -33,12 +32,6 @@ import (
 
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
 )
-
-// resourceMustParse is a thin wrapper around resource.MustParse used by
-// the e2e suites to set node hugepages capacity.
-func resourceMustParse(s string) resource.Quantity {
-	return resource.MustParse(s)
-}
 
 // countDeployments returns the number of Deployments in the given
 // namespace. Polling assertions must propagate list errors rather than treating

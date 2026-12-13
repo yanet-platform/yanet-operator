@@ -29,6 +29,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -344,72 +345,38 @@ func TestApplySharedService_RefusesForeignService(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// F23: Recorder events from the reconcile path (R16)
-// ---------------------------------------------------------------------------
-
-// TestReconcile_EmitsConfigNotLoadedEvent: when the snapshot is
-// empty, reconcile must record a ConfigNotLoaded warning and back off.
-func TestReconcile_EmitsConfigNotLoadedEvent(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "y", Namespace: "yanet",
-			Finalizers: []string{yanetFinalizer}, // skip add-finalizer requeue
-		},
-		Spec: yanetv1alpha1.YanetSpec{BoxType: "release"},
-	}
-	r, _ := makeReconcilerEnv(t, yanet)
-	rec := events.NewFakeRecorder(8)
-	r.Recorder = rec
-
-	res, err := r.reconcileYanet(context.Background(), yanet)
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if res.RequeueAfter == 0 {
-		t.Errorf("expected backoff requeue when config not loaded")
-	}
-	select {
-	case e := <-rec.Events:
-		if !strings.Contains(e, "ConfigNotLoaded") {
-			t.Errorf("expected ConfigNotLoaded, got %q", e)
-		}
-	case <-time.After(100 * time.Millisecond):
-		t.Errorf("expected ConfigNotLoaded event")
-	}
-}
-
-// TestReconcile_EmitsBoxTypeNotFoundEvent: a Yanet pointing at an
-// unknown boxType must surface a BoxTypeNotFound event.
-func TestReconcile_EmitsBoxTypeNotFoundEvent(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "y", Namespace: "yanet",
-			Finalizers: []string{yanetFinalizer},
-		},
-		Spec: yanetv1alpha1.YanetSpec{BoxType: "no-such-box"},
-	}
-	r, _ := makeReconcilerEnv(t, yanet)
-	setConfig(t, r.Client, minimalConfig()) // only "release" exists
-	rec := events.NewFakeRecorder(8)
-	r.Recorder = rec
-
-	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	var found bool
-	for {
-		select {
-		case e := <-rec.Events:
-			if strings.Contains(e, "BoxTypeNotFound") {
-				found = true
+func TestReconcileMissingConfiguration(t *testing.T) {
+	for _, reason := range []string{"ConfigNotLoaded", "BoxTypeNotFound"} {
+		t.Run(reason, func(t *testing.T) {
+			y := reviewYanet()
+			y.Status.Announcer = "Running"
+			r, cl := makeReconcilerEnv(t, y)
+			if reason == "BoxTypeNotFound" {
+				cfg := minimalConfig()
+				cfg.BoxTypes[0].Name = "other"
+				setConfig(t, cl, cfg)
 			}
-			continue
-		case <-time.After(50 * time.Millisecond):
-		}
-		break
-	}
-	if !found {
-		t.Errorf("expected BoxTypeNotFound event")
+			rec := events.NewFakeRecorder(8)
+			r.Recorder = rec
+			if res, err := reviewReconcile(t.Context(), r, y); err != nil || res.RequeueAfter <= 0 {
+				t.Fatalf("expected retry: %+v, %v", res, err)
+			}
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(y), y); err != nil {
+				t.Fatal(err)
+			}
+			degraded := meta.FindStatusCondition(y.Status.Conditions, "Degraded")
+			if degraded == nil || degraded.Status != metav1.ConditionTrue || degraded.Reason != reason ||
+				!meta.IsStatusConditionFalse(y.Status.Conditions, "Ready") || y.Status.Announcer != "Unknown" {
+				t.Fatalf("unexpected status: %+v", y.Status)
+			}
+			select {
+			case event := <-rec.Events:
+				if !strings.HasPrefix(event, "Warning "+reason+" ") {
+					t.Fatalf("unexpected event: %q", event)
+				}
+			default:
+				t.Fatal("missing warning event")
+			}
+		})
 	}
 }

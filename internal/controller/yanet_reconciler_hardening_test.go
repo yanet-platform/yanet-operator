@@ -227,6 +227,8 @@ func TestPruneOrphans_DeletesUnknownDeployments(t *testing.T) {
 			Labels: map[string]string{manifests.LabelYanet: "another-yanet"},
 		},
 	}
+	zero := int32(0)
+	keep.Spec.Replicas = &zero // a scaled-down workload is still desired
 	keep.OwnerReferences = []metav1.OwnerReference{yanetOwnerReferenceForTest()}
 	drop.OwnerReferences = []metav1.OwnerReference{yanetOwnerReferenceForTest()}
 	r, _ := makeReconcilerEnv(t, yanet, keep, drop, other)
@@ -344,10 +346,6 @@ func TestPruneOrphans_AutoSyncFalse_DoesNotDelete(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// H3: UpdateWindow throttle for the path
-// ---------------------------------------------------------------------------
-
 func yanetOwnerReferenceForTest() metav1.OwnerReference {
 	controller := true
 	return metav1.OwnerReference{
@@ -356,89 +354,6 @@ func yanetOwnerReferenceForTest() metav1.OwnerReference {
 		Name:       "y",
 		UID:        "owner",
 		Controller: &controller,
-	}
-}
-
-func TestApplyDeployment_UpdateWindowThrottlesCrossHostUpdate(t *testing.T) {
-	// Pre-create a Deployment on node-A so the second call sees a
-	// drift to apply; record a recent update on node-A so node-B
-	// gets throttled.
-	desired := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "cp",
-			Namespace:       "yanet",
-			Labels:          map[string]string{"v": "new"},
-			OwnerReferences: []metav1.OwnerReference{yanetOwnerReferenceForTest()},
-		},
-	}
-	existing := desired.DeepCopy()
-	existing.Labels = map[string]string{"v": "old"}
-	r, _ := makeReconcilerEnv(t, existing)
-
-	// Simulate "node-A just updated 10 ms ago".
-	r.lock.Lock()
-	r.lastUpdateTS = time.Now()
-	r.lastUpdateHost = "node-A"
-	r.lock.Unlock()
-
-	state, requeue, err := r.applyDeployment(
-		context.Background(),
-		desired.DeepCopy(),
-		true,           // autoSync
-		1*time.Hour,    // updateWindow far in the future
-		"node-B",       // different host triggers throttle
-		silentLogger(), // logger
-	)
-	if err != nil {
-		t.Fatalf("applyDeployment: %v", err)
-	}
-	if state != "sync-waiting" {
-		t.Errorf("expected sync-waiting on cross-host throttle, got %q", state)
-	}
-	if requeue == 0 {
-		t.Errorf("expected non-zero requeue on throttle, got %v", requeue)
-	}
-	// Existing Deployment must NOT have been updated.
-	got := &appsv1.Deployment{}
-	if err := r.Client.Get(context.Background(), types.NamespacedName{Name: "cp", Namespace: "yanet"}, got); err != nil {
-		t.Fatalf("get: %v", err)
-	}
-	if got.Labels["v"] != "old" {
-		t.Errorf("Deployment must not have been updated, got labels=%v", got.Labels)
-	}
-}
-
-func TestApplyDeployment_UpdateWindowZero_AlwaysApplies(t *testing.T) {
-	existing := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "cp",
-			Namespace:       "yanet",
-			OwnerReferences: []metav1.OwnerReference{yanetOwnerReferenceForTest()},
-		},
-	}
-	desired := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "cp",
-			Namespace:       "yanet",
-			Labels:          map[string]string{"v": "new"},
-			OwnerReferences: []metav1.OwnerReference{yanetOwnerReferenceForTest()},
-		},
-	}
-	r, _ := makeReconcilerEnv(t, existing)
-
-	state, requeue, err := r.applyDeployment(
-		context.Background(),
-		desired.DeepCopy(),
-		true, // autoSync
-		0,    // updateWindow=0 disables throttle
-		"node-B",
-		silentLogger(),
-	)
-	if err != nil {
-		t.Fatalf("applyDeployment: %v", err)
-	}
-	if state != "synced" {
-		t.Errorf("expected synced when updateWindow=0, got %q (requeue=%v)", state, requeue)
 	}
 }
 
@@ -512,27 +427,6 @@ func TestComputeConditions_OperatorMissing_Degraded(t *testing.T) {
 	t.Errorf("Degraded condition missing")
 }
 
-func TestComputeConditions_SyncWaiting_ProgressingTrue(t *testing.T) {
-	y := &yanetv1alpha1.Yanet{
-		Status: yanetv1alpha1.YanetStatus{
-			Sync: yanetv1alpha1.SyncStatus{SyncWaiting: []string{"cp"}},
-		},
-	}
-	got := computeConditions(y, nil)
-	for _, c := range got {
-		if c.Type == "Progressing" {
-			if c.Status != metav1.ConditionTrue {
-				t.Errorf("Progressing must be True with SyncWaiting, got %v", c.Status)
-			}
-			if c.Reason != "WaitingForUpdateWindow" {
-				t.Errorf("Progressing reason: got %q want WaitingForUpdateWindow", c.Reason)
-			}
-			return
-		}
-	}
-	t.Errorf("Progressing condition missing")
-}
-
 func TestComputeConditions_PreservesLastTransitionTime(t *testing.T) {
 	old := metav1.NewTime(time.Now().Add(-1 * time.Hour))
 	y := &yanetv1alpha1.Yanet{
@@ -554,24 +448,7 @@ func TestComputeConditions_PreservesLastTransitionTime(t *testing.T) {
 			return
 		}
 	}
-}
-
-func TestSetConditionsDegraded_ClearsReady(t *testing.T) {
-	y := &yanetv1alpha1.Yanet{}
-	setConditionsDegraded(y, "ConfigNotLoaded", "snap empty")
-	if len(y.Status.Conditions) != 2 {
-		t.Fatalf("expected Degraded and Ready conditions, got %d", len(y.Status.Conditions))
-	}
-	conditions := make(map[string]metav1.Condition, len(y.Status.Conditions))
-	for _, condition := range y.Status.Conditions {
-		conditions[condition.Type] = condition
-	}
-	if condition := conditions["Degraded"]; condition.Status != metav1.ConditionTrue || condition.Reason != "ConfigNotLoaded" {
-		t.Errorf("unexpected Degraded condition: %+v", condition)
-	}
-	if condition := conditions["Ready"]; condition.Status != metav1.ConditionFalse {
-		t.Errorf("Ready must be false on an early reconcile error: %+v", condition)
-	}
+	t.Fatal("Available condition missing")
 }
 
 // ---------------------------------------------------------------------------

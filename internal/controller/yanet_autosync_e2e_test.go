@@ -24,230 +24,86 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
+	api "github.com/yanet-platform/yanet-operator/api/v1alpha1"
 	"github.com/yanet-platform/yanet-operator/internal/helpers"
-	"k8s.io/apimachinery/pkg/runtime"
+	"github.com/yanet-platform/yanet-operator/internal/manifests"
 )
 
-var _ = Describe("AutoSync Behavior E2E Tests", func() {
-	testContext := context.Background()
+var _ = Describe("AutoSync behavior", func() {
+	It("reports missing workloads, then syncs both nodes and their patched dataplanes when enabled", func() {
+		const ns = "e2e-autosync-v2"
+		testContext := context.Background()
+		ensureNamespace(testContext, ns)
+		spec := minimalConfigSpec()
+		// Kubernetes requires CPU or memory alongside hugepage reservations.
+		spec.Patches = []api.NamedPatch{{Name: "resources", Patch: runtime.RawExtension{
+			Raw: []byte(`{"spec":{"template":{"spec":{"containers":[{"name":"dataplane","resources":{"limits":{"memory":"1Gi"}}}]}}}}`),
+		}}}
+		spec.BoxTypes[0].Components.Dataplane.Patches = []string{"resources"}
+		config := &api.YanetConfig{ObjectMeta: metav1.ObjectMeta{Name: api.YanetConfigName}, Spec: spec}
+		Expect(k8sClient.Create(testContext, config)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(testContext, config)).To(Succeed()) })
 
-	// Each context uses a dedicated namespace + unique node-selector
-	// label so its Deployments and Nodes never collide with other suites.
-
-	Context("AutoSync behavior", func() {
-		const (
-			ns        = "e2e-autosync-v2"
-			nodeName  = "autosync-v2-node"
-			selKey    = "e2e-autosync-v2"
-			selVal    = "yes"
-			boxTypeNm = "autosync-box"
-		)
-		var config *yanetv1alpha1.YanetConfig
-		var node *corev1.Node
-
-		BeforeEach(func() {
-			ensureNamespace(testContext, ns)
-
-			config = &yanetv1alpha1.YanetConfig{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: yanetv1alpha1.YanetConfigName,
-				},
-				Spec: yanetv1alpha1.YanetConfigSpec{
-					Components: yanetv1alpha1.ComponentsSpec{
-						Controlplane: yanetv1alpha1.ControlplaneSpec{
-							Image: yanetv1alpha1.ImageRef{Name: "docker.io/test/cp", Tag: "v1"},
-						},
-						Dataplane: yanetv1alpha1.DataplaneSpec{
-							Image: yanetv1alpha1.ImageRef{Name: "docker.io/test/dp", Tag: "v1"},
-						},
-					},
-					BoxTypes: []yanetv1alpha1.BoxType{{
-						Name: boxTypeNm,
-						Components: yanetv1alpha1.BoxComponents{
-							Controlplane: &yanetv1alpha1.BoxComponent{},
-							Dataplane:    &yanetv1alpha1.BoxDataplane{},
-						},
-					}},
-				},
+		selector := map[string]string{"e2e-autosync": "yes"}
+		for _, name := range []string{"autosync-a", "autosync-b"} {
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Labels: selector},
+				Status:     corev1.NodeStatus{Capacity: corev1.ResourceList{"hugepages-1Gi": resource.MustParse("10Gi")}},
 			}
-			Expect(k8sClient.Create(testContext, config)).Should(Succeed())
-
-			node = &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:   nodeName,
-					Labels: map[string]string{selKey: selVal},
-				},
-				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{
-						"hugepages-1Gi": resourceMustParse("10Gi"),
-					},
-				},
-			}
-			Expect(k8sClient.Create(testContext, node)).Should(Succeed())
-		})
-
-		AfterEach(func() {
+			Expect(k8sClient.Create(testContext, node)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(testContext, node)).To(Succeed()) })
+		}
+		yanet := &api.Yanet{
+			ObjectMeta: metav1.ObjectMeta{Name: "autosync", Namespace: ns},
+			Spec:       api.YanetSpec{BoxType: "release", NodeSelector: selector, AutoSync: helpers.PtrFalse()},
+		}
+		Expect(k8sClient.Create(testContext, yanet)).To(Succeed())
+		DeferCleanup(func() {
 			cleanupYanet(testContext, ns)
 			cleanupDeployments(testContext, ns)
-			if node != nil {
-				_ = k8sClient.Delete(testContext, node)
-			}
-			if config != nil {
-				_ = k8sClient.Delete(testContext, config)
-			}
+			cleanupServices(testContext, ns)
 		})
 
-		It("Should create Deployments when autoSync=true", func() {
-			yanet := &yanetv1alpha1.Yanet{
-				ObjectMeta: metav1.ObjectMeta{Name: "autosync-true-v2", Namespace: ns},
-				Spec: yanetv1alpha1.YanetSpec{
-					BoxType:      boxTypeNm,
-					NodeSelector: map[string]string{selKey: selVal},
-					AutoSync:     helpers.PtrBool(true),
-				},
-			}
-			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
+		key := client.ObjectKeyFromObject(yanet)
+		Eventually(func() (int, error) {
+			current := &api.Yanet{}
+			err := k8sClient.Get(testContext, key, current)
+			return len(current.Status.Sync.OutOfSync), err
+		}, 15*time.Second, 500*time.Millisecond).Should(Equal(4))
+		Consistently(func() (int, error) {
+			return countDeployments(testContext, ns)
+		}, 3*time.Second, 500*time.Millisecond).Should(Equal(0))
 
-			Eventually(func() (int, error) {
-				return countDeployments(testContext, ns)
-			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0),
-				"deployments should be created when autoSync=true")
-		})
-
-		It("Should create Deployments when toggling autoSync from false to true", func() {
-			yanet := &yanetv1alpha1.Yanet{
-				ObjectMeta: metav1.ObjectMeta{Name: "autosync-toggle-v2", Namespace: ns},
-				Spec: yanetv1alpha1.YanetSpec{
-					BoxType:      boxTypeNm,
-					NodeSelector: map[string]string{selKey: selVal},
-					AutoSync:     helpers.PtrBool(false),
-				},
-			}
-			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
-
-			// Wait for report-only reconciliation before checking for non-creation.
-			Eventually(func() (int, error) {
-				current := &yanetv1alpha1.Yanet{}
-				err := k8sClient.Get(testContext, client.ObjectKeyFromObject(yanet), current)
-				return len(current.Status.Sync.OutOfSync), err
-			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0))
-			Consistently(func() (int, error) {
-				return countDeployments(testContext, ns)
-			}, 3*time.Second, 500*time.Millisecond).Should(Equal(0),
-				"no deployments should be created when autoSync=false")
-
-			Expect(k8sClient.Get(testContext, types.NamespacedName{Name: "autosync-toggle-v2", Namespace: ns}, yanet)).Should(Succeed())
-			yanet.Spec.AutoSync = helpers.PtrBool(true)
-			Expect(k8sClient.Update(testContext, yanet)).Should(Succeed())
-
-			Eventually(func() (int, error) {
-				return countDeployments(testContext, ns)
-			}, 15*time.Second, 500*time.Millisecond).Should(BeNumerically(">", 0),
-				"deployments should be created after toggling autoSync to true")
-		})
-	})
-
-	Context("AutoSync with patches", func() {
-		const (
-			ns        = "e2e-autosync-patch"
-			nodeName  = "autosync-patch-node"
-			selKey    = "e2e-autosync-patch"
-			selVal    = "yes"
-			boxTypeNm = "patched-box"
-		)
-		var config *yanetv1alpha1.YanetConfig
-		var node *corev1.Node
-
-		BeforeEach(func() {
-			ensureNamespace(testContext, ns)
-
-			config = &yanetv1alpha1.YanetConfig{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: yanetv1alpha1.YanetConfigName,
-				},
-				Spec: yanetv1alpha1.YanetConfigSpec{
-					Components: yanetv1alpha1.ComponentsSpec{
-						Controlplane: yanetv1alpha1.ControlplaneSpec{
-							Image: yanetv1alpha1.ImageRef{Name: "docker.io/test/cp", Tag: "v1"},
-						},
-						Dataplane: yanetv1alpha1.DataplaneSpec{
-							Image: yanetv1alpha1.ImageRef{Name: "docker.io/test/dp", Tag: "v1"},
-						},
-					},
-					Patches: []yanetv1alpha1.NamedPatch{{
-						Name: "test-patch",
-						Patch: runtime.RawExtension{
-							Raw: []byte(`{"spec":{"template":{"metadata":{"annotations":{"patched":"true"}}}}}`),
-						},
-					}},
-					BoxTypes: []yanetv1alpha1.BoxType{{
-						Name: boxTypeNm,
-						Components: yanetv1alpha1.BoxComponents{
-							Controlplane: &yanetv1alpha1.BoxComponent{
-								Patches: []string{"test-patch"},
-							},
-							Dataplane: &yanetv1alpha1.BoxDataplane{},
-						},
-					}},
-				},
-			}
-			Expect(k8sClient.Create(testContext, config)).Should(Succeed())
-
-			node = &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:   nodeName,
-					Labels: map[string]string{selKey: selVal},
-				},
-				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{
-						"hugepages-1Gi": resourceMustParse("10Gi"),
-					},
-				},
-			}
-			Expect(k8sClient.Create(testContext, node)).Should(Succeed())
-		})
-
-		AfterEach(func() {
-			cleanupYanet(testContext, ns)
-			cleanupDeployments(testContext, ns)
-			if node != nil {
-				_ = k8sClient.Delete(testContext, node)
-			}
-			if config != nil {
-				_ = k8sClient.Delete(testContext, config)
-			}
-		})
-
-		It("Should apply patches when autoSync=true", func() {
-			yanet := &yanetv1alpha1.Yanet{
-				ObjectMeta: metav1.ObjectMeta{Name: "autosync-with-patch", Namespace: ns},
-				Spec: yanetv1alpha1.YanetSpec{
-					BoxType:      boxTypeNm,
-					NodeSelector: map[string]string{selKey: selVal},
-					AutoSync:     helpers.PtrBool(true),
-				},
-			}
-			Expect(k8sClient.Create(testContext, yanet)).Should(Succeed())
-
-			Eventually(func() (bool, error) {
-				depList := &appsv1.DeploymentList{}
-				if err := k8sClient.List(testContext, depList, client.InNamespace(ns)); err != nil {
-					return false, err
+		Expect(k8sClient.Get(testContext, key, yanet)).To(Succeed())
+		yanet.Spec.AutoSync = helpers.PtrBool(true)
+		Expect(k8sClient.Update(testContext, yanet)).To(Succeed())
+		Eventually(func(g Gomega) {
+			current := &api.Yanet{}
+			g.Expect(k8sClient.Get(testContext, key, current)).To(Succeed())
+			g.Expect(current.Status.NodesStatus).To(HaveLen(2))
+			g.Expect(current.Status.NodesStatus).To(HaveKey("autosync-a"))
+			g.Expect(current.Status.NodesStatus).To(HaveKey("autosync-b"))
+			g.Expect(current.Status.Services).To(ConsistOf("yanet-release-controlplane-numa0"))
+			deps := &appsv1.DeploymentList{}
+			g.Expect(k8sClient.List(testContext, deps, client.InNamespace(ns))).To(Succeed())
+			g.Expect(deps.Items).To(HaveLen(4))
+			var names, dataplanes []string
+			for _, dep := range deps.Items {
+				names = append(names, dep.Name)
+				if dep.Labels[manifests.LabelComponent] == "dataplane" {
+					dataplanes = append(dataplanes, dep.Labels[manifests.LabelNode])
+					limits := dep.Spec.Template.Spec.Containers[0].Resources.Limits
+					g.Expect(limits.Memory().String()).To(Equal("1Gi"))
 				}
-				for i := range depList.Items {
-					ann := depList.Items[i].Spec.Template.Annotations
-					if ann != nil && ann["patched"] == "true" {
-						return true, nil
-					}
-				}
-				return false, nil
-			}, 15*time.Second, 500*time.Millisecond).Should(BeTrue(),
-				"patch should be applied to deployment when autoSync=true")
-		})
+			}
+			g.Expect(dataplanes).To(ConsistOf("autosync-a", "autosync-b"))
+			g.Expect(current.Status.Sync.OutOfSync).To(BeEmpty())
+			g.Expect(current.Status.Sync.Synced).To(ConsistOf(names))
+		}, 15*time.Second, 500*time.Millisecond).Should(Succeed())
 	})
 })

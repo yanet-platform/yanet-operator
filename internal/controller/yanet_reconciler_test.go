@@ -35,7 +35,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // testScheme builds a runtime.Scheme that knows the v1alpha1 API plus the
@@ -593,18 +592,16 @@ func TestReconcile_Disabled_ScalesToZero(t *testing.T) {
 }
 
 func TestReconcile_GlobalStopOnFirstReconcile(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release"},
-	}
+	yanet := reviewYanet()
+	yanet.Finalizers = nil
 	config := &yanetv1alpha1.YanetConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: yanetv1alpha1.YanetConfigName},
 		Spec:       minimalConfig(),
 	}
 	config.Spec.Stop = true
-	r, _ := makeReconcilerEnv(t, yanet, config)
+	r, _ := makeReconcilerEnv(t, yanet, config, reviewNode())
 
-	res, err := r.reconcileYanet(context.Background(), yanet)
+	res, err := reviewReconcile(t.Context(), r, yanet)
 	if err != nil || res != (ctrl.Result{}) {
 		t.Fatalf("persisted global stop must short-circuit on the first reconcile: %+v %v", res, err)
 	}
@@ -612,36 +609,23 @@ func TestReconcile_GlobalStopOnFirstReconcile(t *testing.T) {
 	if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(yanet), got); err != nil {
 		t.Fatalf("get Yanet: %v", err)
 	}
-	if controllerutil.ContainsFinalizer(got, yanetFinalizer) {
-		t.Fatal("persisted global stop must prevent finalizer installation on startup")
+	if len(got.Finalizers) != 0 || len(reviewDeployments(t, r)) != 0 {
+		t.Fatal("persisted global stop must prevent finalizer and workload creation on startup")
 	}
 }
 
 func TestReconcile_NoMatchingNodes_StatusEmpty(t *testing.T) {
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet"},
-		Spec: yanetv1alpha1.YanetSpec{
-			BoxType:      "release",
-			NodeSelector: map[string]string{"role": "yanet"},
-		},
-	}
-	r, _ := makeReconcilerEnv(t, yanet)
+	yanet, node := reviewYanet(), reviewNode()
+	node.Labels["pool"] = "other"
+	r, _ := makeReconcilerEnv(t, yanet, node)
 	setConfig(t, r.Client, minimalConfig())
-	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
-		t.Fatalf("finalizer install: %v", err)
+	reconcileAndRead(t, r, yanet)
+	services := &corev1.ServiceList{}
+	if err := r.List(t.Context(), services); err != nil {
+		t.Fatal(err)
 	}
-	if err := r.Client.Get(context.Background(), types.NamespacedName{Name: "y", Namespace: "yanet"}, yanet); err != nil {
-		t.Fatalf("re-get: %v", err)
-	}
-	if _, err := r.reconcileYanet(context.Background(), yanet); err != nil {
-		t.Fatalf("err: %v", err)
-	}
-	got := &yanetv1alpha1.Yanet{}
-	if err := r.Client.Get(context.Background(), types.NamespacedName{Name: "y", Namespace: "yanet"}, got); err != nil {
-		t.Fatalf("re-get: %v", err)
-	}
-	if len(got.Status.NodesStatus) != 0 {
-		t.Errorf("no nodes ⇒ NodesStatus empty, got %v", got.Status.NodesStatus)
+	if len(yanet.Status.NodesStatus) != 0 || len(reviewDeployments(t, r)) != 0 || len(services.Items) != 0 {
+		t.Fatal("unmatched nodes must not produce node status, Deployments or Services")
 	}
 }
 
