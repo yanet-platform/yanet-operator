@@ -228,6 +228,14 @@ type YanetStatus struct {
 	// than one tag is running, for example during a rollout or with autoSync disabled.
 	// +optional
 	Version string `json:"version,omitempty"`
+
+	// Announcer reports the observed announcer container across nodes, not
+	// route advertisements. Partial means some target nodes lack a running
+	// announcer. Off means none is requested or running. Unknown means the
+	// observation could not be completed.
+	// +kubebuilder:validation:Enum=Running;Partial;Stopped;Off;Unknown
+	// +optional
+	Announcer string `json:"announcer,omitempty"`
 }
 
 // SyncStatus summarises generated Deployments by sync state.
@@ -269,6 +277,7 @@ type NodeStatus struct {
 //+kubebuilder:printcolumn:name="BoxType",type=string,JSONPath=`.spec.boxType`
 //+kubebuilder:printcolumn:name="AutoSync",type=boolean,JSONPath=`.spec.autoSync`
 //+kubebuilder:printcolumn:name="Version",type=string,JSONPath=`.status.version`
+//+kubebuilder:printcolumn:name="Announcer",type=string,JSONPath=`.status.announcer`
 //+kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
 //+kubebuilder:printcolumn:name="Progressing",type=string,JSONPath=`.status.conditions[?(@.type=="Progressing")].status`
 //+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

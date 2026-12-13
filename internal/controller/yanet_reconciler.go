@@ -74,6 +74,9 @@ func (r *YanetReconciler) updateStatus(
 	mutate func(*yanetv1alpha1.Yanet),
 ) error {
 	base := yanet.DeepCopy()
+	// Early failures (e.g. invalid placement) can skip Pod collection entirely.
+	// Only a fresh observation may report an active announcer.
+	yanet.Status.Announcer = "Unknown"
 	mutate(yanet)
 	if apiequality.Semantic.DeepEqual(base.Status, yanet.Status) {
 		return nil
@@ -560,15 +563,13 @@ func (r *YanetReconciler) finishInstallation(ctx context.Context, yanet *yanetv1
 		serviceNames = append(serviceNames, name)
 	}
 	sort.Strings(serviceNames)
-	pods, version, podErr := collectPods(ctx, r.Client, yanet)
+	pods, podErr := collectPods(ctx, r.Client, yanet, plan)
 	if podErr != nil {
 		state.reconcileErrs = append(state.reconcileErrs, podErr)
-		// Preserve the last observation when the API could not be read.
-		pods, version = yanet.Status.Pods, yanet.Status.Version
 	}
 	observe := func(current *yanetv1alpha1.Yanet) {
 		setCertificateConditions(current, plan.cfg.Certificates != nil, state.certificatesIssued, state.credentialsDelivered)
-		setInstallationObservations(current, nodesStatus, serviceNames, pods, version)
+		setInstallationObservations(current, nodesStatus, serviceNames, pods)
 	}
 	reportFailure := func(err error) (ctrl.Result, error) {
 		statusErr := r.updateStatus(ctx, yanet, func(current *yanetv1alpha1.Yanet) {
@@ -641,12 +642,15 @@ func (r *YanetReconciler) finishInstallation(ctx context.Context, yanet *yanetv1
 	return ctrl.Result{}, nil
 }
 
-func setInstallationObservations(yanet *yanetv1alpha1.Yanet, nodes map[string]yanetv1alpha1.NodeStatus, services []string, pods map[corev1.PodPhase][]string, version string) {
+func setInstallationObservations(yanet *yanetv1alpha1.Yanet, nodes map[string]yanetv1alpha1.NodeStatus, services []string, pods podObservations) {
 	yanet.Status.NodesStatus = nodes
 	yanet.Status.Services = services
 	yanet.Status.Sync = aggregateSyncStatus(nodes)
-	yanet.Status.Pods = pods
-	yanet.Status.Version = version
+	if pods.byPhase != nil {
+		yanet.Status.Pods = pods.byPhase
+		yanet.Status.Version = pods.version
+		yanet.Status.Announcer = pods.announcer
+	}
 }
 
 // preflightResources resolves and validates every effective component

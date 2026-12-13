@@ -28,6 +28,9 @@ spec:
     - jsonPath: .status.version
       name: Version
       type: string
+    - jsonPath: .status.announcer
+      name: Announcer
+      type: string
     - jsonPath: .status.conditions[?(@.type=="Available")].status
       name: Available
       type: string
@@ -378,6 +381,19 @@ spec:
           status:
             description: YanetStatus describes the observed state of a Yanet installation.
             properties:
+              announcer:
+                description: |-
+                  Announcer reports the observed announcer container across nodes, not
+                  route advertisements. Partial means some target nodes lack a running
+                  announcer. Off means none is requested or running. Unknown means the
+                  observation could not be completed.
+                enum:
+                - Running
+                - Partial
+                - Stopped
+                - "Off"
+                - Unknown
+                type: string
               conditions:
                 description: Conditions hold latest observations.
                 items:

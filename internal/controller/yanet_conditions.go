@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -179,31 +180,54 @@ func setConditionsDegraded(yanet *yanetv1alpha1.Yanet, reason, message string) {
 	meta.SetStatusCondition(&yanet.Status.Conditions, ready)
 }
 
-// collectPods lists Pods labelled as ours, groups their names by phase and
-// reports the declared image tags of running dataplane containers.
+type podObservations struct {
+	byPhase   map[corev1.PodPhase][]string
+	version   string
+	announcer string
+}
+
+func containerRunning(statuses []corev1.ContainerStatus, name string) bool {
+	return slices.ContainsFunc(statuses, func(container corev1.ContainerStatus) bool {
+		return container.Name == name && container.State.Running != nil
+	})
+}
+
+// Use one Pod snapshot for the phase buckets, dataplane tags and announcer.
 func collectPods(
 	ctx context.Context,
-	cl client.Client,
+	cl client.Reader,
 	yanet *yanetv1alpha1.Yanet,
-) (pods map[corev1.PodPhase][]string, version string, err error) {
+	plan *installationPlan,
+) (podObservations, error) {
 	list := &corev1.PodList{}
 	if err := cl.List(ctx, list,
 		client.InNamespace(yanet.Namespace),
 		client.MatchingLabels{manifests.LabelYanet: yanet.Name},
 	); err != nil {
-		return nil, "", fmt.Errorf("list Pods for Yanet %s/%s: %w", yanet.Namespace, yanet.Name, err)
+		return podObservations{}, fmt.Errorf("list Pods for Yanet %s/%s: %w", yanet.Namespace, yanet.Name, err)
 	}
-	pods = map[corev1.PodPhase][]string{}
+	pods := map[corev1.PodPhase][]string{}
 	tags := map[string]struct{}{}
+	running := sets.New[string]()
+	var announcer string
 	for i := range list.Items {
 		p := &list.Items[i]
 		pods[p.Status.Phase] = append(pods[p.Status.Phase], p.Name)
+		if state := announcerPodState(p, plan.cfg); state != "" {
+			owned, err := podOwnedByYanet(ctx, cl, p, yanet)
+			if err != nil {
+				return podObservations{}, err
+			}
+			if owned && state == "Unknown" {
+				announcer = "Unknown"
+			} else if owned {
+				running.Insert(p.Spec.NodeName)
+			}
+		}
 		if p.Status.Phase != corev1.PodRunning || p.Labels[manifests.LabelComponent] != string(helpers.KindDataplane) {
 			continue
 		}
-		if !slices.ContainsFunc(p.Status.ContainerStatuses, func(container corev1.ContainerStatus) bool {
-			return container.Name == yanetv1alpha1.DataplaneContainerName && container.State.Running != nil
-		}) {
+		if !containerRunning(p.Status.ContainerStatuses, yanetv1alpha1.DataplaneContainerName) {
 			continue
 		}
 		for _, container := range p.Spec.Containers {
@@ -217,7 +241,13 @@ func collectPods(
 	for k := range pods {
 		sort.Strings(pods[k])
 	}
-	return pods, strings.Join(slices.Sorted(maps.Keys(tags)), ","), nil
+	if announcer == "" {
+		announcer = announcerStatus(plan, running)
+	}
+	return podObservations{
+		byPhase: pods, version: strings.Join(slices.Sorted(maps.Keys(tags)), ","),
+		announcer: announcer,
+	}, nil
 }
 
 // imageTag returns the tag of an image reference without its digest.

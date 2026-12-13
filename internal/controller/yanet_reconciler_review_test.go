@@ -402,6 +402,8 @@ func TestReconcileRemovesReleasedNodeFromStatus(t *testing.T) {
 func TestReconcileReview_PodListFailureRetries(t *testing.T) {
 	testContext := context.Background()
 	yanet := reviewYanet()
+	yanet.Status.Announcer = "Running"
+	yanet.Status.Version = "v1"
 	r, _ := makeReconcilerEnv(t, yanet)
 	setConfig(t, r.Client, minimalConfig())
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -415,6 +417,13 @@ func TestReconcileReview_PodListFailureRetries(t *testing.T) {
 	result, err := reviewReconcile(testContext, r, yanet)
 	if err == nil || !strings.Contains(err.Error(), "Pod list failure") {
 		t.Fatalf("Pod list failure must be retried, not reported as healthy: %+v, %v", result, err)
+	}
+	current := &yanetv1alpha1.Yanet{}
+	if err := r.Get(testContext, client.ObjectKeyFromObject(yanet), current); err != nil {
+		t.Fatal(err)
+	}
+	if current.Status.Announcer != "Unknown" || current.Status.Version != "v1" {
+		t.Fatalf("failed Pod read: announcer=%q, last version=%q", current.Status.Announcer, current.Status.Version)
 	}
 }
 
