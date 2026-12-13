@@ -24,6 +24,11 @@ func OperatorMembershipLabel(operator string) string {
 	return operatorMembershipPrefix + shortHashStr(operator)
 }
 
+// SidecarContainerName is the restartable init container for a dataplane role.
+func SidecarContainerName(role string) string {
+	return scopedOperatorName(role, role)
+}
+
 func scopedOperatorName(operator, name string) string {
 	result := operatorContainerPrefix + shortHashStr(operator) + "-" + name
 	if len(result) > 63 {
@@ -178,7 +183,7 @@ func validateSidecarComposition(pod *corev1.PodSpec, component *helpers.Resolved
 	var expected []string
 	for _, sidecar := range component.Sidecars {
 		if sidecar.Enabled {
-			expected = append(expected, scopedOperatorName(sidecar.Name, sidecar.Name))
+			expected = append(expected, SidecarContainerName(sidecar.Name))
 		}
 	}
 	index := 0

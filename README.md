@@ -33,7 +33,7 @@ After release publication, install into a cluster with the new CRDs:
 ```bash
 helm install yanet-operator \
   oci://ghcr.io/yanet-platform/charts/yanet-operator \
-  --version 4.2.0 \
+  --version 4.3.0 \
   --namespace yanet-system \
   --create-namespace
 ```
@@ -125,6 +125,29 @@ Node names must fit Kubernetes label values (at most 63 characters), since workl
 labels contain the node name. The scheduler pin uses required affinity on
 `metadata.name`, independently of the hostname label. Unsupported names
 fail resource preflight before workloads or certificates are written.
+
+### Inspect running workloads
+
+`kubectl get yanets -A` shows `AutoSync`, the running dataplane image tags
+(`Version`) and the `Announcer` column (`status.announcer`). The operator checks
+the primary container of the standalone `announcer` role or the corresponding
+native dataplane sidecar. A running helper in the same Pod does not count.
+
+| Announcer | Meaning |
+| --- | --- |
+| `Running` | An announcer is running and no requested node is missing one. This includes a still-running process after a report-only disable. |
+| `Partial` | An announcer is running, but at least one requested node lacks one. |
+| `Stopped` | At least one node requires an announcer and none is running. |
+| `Off` | No announcer is requested or running. |
+| `Unknown` | The controller could not read the workload state or identify the primary container of an older Pod. |
+
+Terminating Pods do not count. `stop: true` freezes status too. Container state
+does not establish BGP advertisements or forwarding. `Available` and `Ready`
+describe reconciliation; see [rollout limits](ARCHITECTURE.md#rollout-limits).
+
+For an [upgrade from 4.2.x](release-notes/v4.3.0.md#upgrading-from-42x), sync
+the `yanets.yanet.yanet-platform.io` CRD in place before upgrading the controller.
+Helm does not update `crds/` on upgrade.
 
 ## Runtime contract
 

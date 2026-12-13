@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -33,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -243,6 +245,36 @@ func TestAPIServerDefaulting(t *testing.T) {
 	if len(deployments(t)) != 2 || len(services(t)) != 1 {
 		t.Fatal("expected two Deployments and one shared Service")
 	}
+	t.Run("announcer-column", func(t *testing.T) {
+		// Request the same server-side table as kubectl get, including CRD
+		// field pruning and the actual printer JSONPath.
+		discoveryClient, err := discovery.NewDiscoveryClientForConfig(restConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := discoveryClient.RESTClient().Get().
+			AbsPath("apis", yanetv1alpha1.GroupVersion.String(), "namespaces", yanet.Namespace, "yanets", yanet.Name).
+			SetHeader("Accept", "application/json;as=Table;v=v1;g=meta.k8s.io").DoRaw(testContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var table metav1.Table
+		if err := json.Unmarshal(data, &table); err != nil {
+			t.Fatal(err)
+		}
+		if len(table.Rows) != 1 {
+			t.Fatalf("expected one Yanet row, got %d", len(table.Rows))
+		}
+		for i, column := range table.ColumnDefinitions {
+			if column.Name == "Announcer" && column.Priority == 0 {
+				if got := table.Rows[0].Cells[i]; got != "Off" {
+					t.Fatalf("box without an announcer: got %v, want Off", got)
+				}
+				return
+			}
+		}
+		t.Fatal("kubectl get yanets has no default Announcer column")
+	})
 	t.Run("no-op", func(t *testing.T) {
 		before, beforeServices := deployments(t), services(t)
 		c.writes = 0

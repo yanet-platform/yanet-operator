@@ -25,8 +25,8 @@ import (
 	yanetv1alpha1 "github.com/yanet-platform/yanet-operator/api/v1alpha1"
 	"github.com/yanet-platform/yanet-operator/internal/manifests"
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -127,53 +127,103 @@ func TestReconcileDeletionRetriesFailedCleanup(t *testing.T) {
 	}
 }
 
-func TestReconcileThrottledNodeEventuallyUpdates(t *testing.T) {
-	testContext := context.Background()
-	enabled := true
-	yanet := &yanetv1alpha1.Yanet{
-		ObjectMeta: metav1.ObjectMeta{Name: "y", Namespace: "yanet", UID: "owner", Finalizers: []string{yanetFinalizer}},
-		Spec:       yanetv1alpha1.YanetSpec{BoxType: "release", AutoSync: &enabled},
+func TestReconcileStopFreezesDeletion(t *testing.T) {
+	y := reviewYanet()
+	now := metav1.Now()
+	y.DeletionTimestamp = &now
+	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: "owned", Namespace: y.Namespace, OwnerReferences: []metav1.OwnerReference{yanetOwnerReferenceForTest()},
+	}}
+	r, cl := makeReconcilerEnv(t, y, d)
+	cfg := minimalConfig()
+	cfg.Stop = true
+	setConfig(t, cl, cfg)
+	if result, err := reviewReconcile(t.Context(), r, y); err != nil || result != (ctrl.Result{}) {
+		t.Fatalf("stopped deletion: %+v, %v", result, err)
 	}
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}}
-	r, _ := makeReconcilerEnv(t, yanet, node)
-	palette := minimalConfig()
-	palette.UpdateWindow = 3600
-	setConfig(t, r.Client, palette)
-	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(yanet)}
-	if _, err := r.Reconcile(testContext, request); err != nil {
-		t.Fatal(err)
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(d), d); err != nil || !d.DeletionTimestamp.IsZero() {
+		t.Fatalf("owned Deployment must remain active: %v", err)
 	}
-	palette.Components.Dataplane.Image.Tag = "v2"
-	setConfig(t, r.Client, palette)
-	// Set the protected throttle timestamp as in the existing throttle tests;
-	// no wall-clock waiting or production clock change is necessary.
-	r.lock.Lock()
-	r.lastUpdateHost, r.lastUpdateTS = "node-1", time.Now()
-	r.lock.Unlock()
-	result, err := r.Reconcile(testContext, request)
-	if err != nil || result.RequeueAfter <= 0 {
-		t.Fatalf("different-node update must wait: result=%+v err=%v", result, err)
+	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(y), y); err != nil || len(y.Finalizers) != 1 || y.Finalizers[0] != yanetFinalizer {
+		t.Fatalf("stop must preserve the finalizer: %v, %v", y.Finalizers, err)
 	}
-	assertImage := func(want string) {
+}
+
+func TestUpdateWindowLimitsSharedRolloutAcrossInstallations(t *testing.T) {
+	var installations []*yanetv1alpha1.Yanet
+	var objects []client.Object
+	for _, pool := range []string{"east", "west", "north", "south"} {
+		y := reviewInstallation(pool, "")
+		y.Spec.NodeSelector = map[string]string{"pool": pool}
+		installations = append(installations, y)
+		objects = append(objects, y)
+		for _, suffix := range []string{"-a", "-b"} {
+			node := reviewNode()
+			node.Name, node.Labels["pool"] = pool+suffix, pool
+			objects = append(objects, node)
+		}
+	}
+	r, cl := makeReconcilerEnv(t, objects...)
+	cfg := minimalConfig()
+	cfg.UpdateWindow = 300
+	setConfig(t, cl, cfg)
+	for _, y := range installations {
+		reconcileAndRead(t, r, y)
+	}
+	cfg.Components.Dataplane.Image.Tag, cfg.Components.Controlplane.Image.Tag = "v2", "v2"
+	setConfig(t, cl, cfg)
+	checkRollout := func(wantHosts int) {
 		t.Helper()
-		deployments := &appsv1.DeploymentList{}
-		if listErr := r.List(testContext, deployments, client.MatchingLabels{manifests.LabelComponent: "dataplane"}); listErr != nil {
-			t.Fatal(listErr)
+		waiting := 0
+		for _, y := range installations {
+			result, err := reviewReconcile(t.Context(), r, y)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current := &yanetv1alpha1.Yanet{}
+			if err := cl.Get(t.Context(), client.ObjectKeyFromObject(y), current); err != nil {
+				t.Fatal(err)
+			}
+			n := len(current.Status.Sync.SyncWaiting)
+			waiting += n
+			if (result.RequeueAfter > 0) != (n > 0) {
+				t.Fatalf("%s: waiting=%d, requeue=%v", y.Name, n, result.RequeueAfter)
+			}
+			progress := meta.FindStatusCondition(current.Status.Conditions, "Progressing")
+			if n > 0 && (progress == nil || progress.Status != metav1.ConditionTrue || progress.Reason != "WaitingForUpdateWindow") {
+				t.Fatalf("%s: expected WaitingForUpdateWindow, got %+v", y.Name, progress)
+			}
 		}
-		if len(deployments.Items) != 1 {
-			t.Fatalf("expected one dataplane, got %d", len(deployments.Items))
+		// Count persisted templates, not Update calls (which include dry runs).
+		changed := map[string]int{}
+		deps := reviewDeployments(t, r)
+		for _, d := range deps {
+			switch image := d.Spec.Template.Spec.Containers[0].Image; image {
+			case "dp:v2", "cp:v2":
+				changed[d.Labels[manifests.LabelNode]]++
+			case "dp:v1", "cp:v1":
+			default:
+				t.Fatalf("unexpected image %q on %s", image, d.Name)
+			}
 		}
-		if got := deployments.Items[0].Spec.Template.Spec.Containers[0].Image; got != want {
-			t.Fatalf("dataplane image: got %q, want %q", got, want)
+		if len(deps) != 16 || len(changed) != wantHosts || waiting != 16-2*wantHosts {
+			t.Fatalf("%d deployments, %d waiting, updated hosts %v, want %d hosts", len(deps), waiting, changed, wantHosts)
+		}
+		for host, count := range changed {
+			if count != 2 {
+				t.Fatalf("%s: expected both components to update, got %d", host, count)
+			}
 		}
 	}
-	assertImage("dp:v1")
+	checkRollout(1)
+	checkRollout(1)                  // repeated watch events must not advance the rollout
+	r = &YanetReconciler{Client: cl} // leader replacement, same cluster
+	checkRollout(2)
 	r.lock.Lock()
-	r.lastUpdateTS = time.Now().Add(-2 * time.Hour)
+	r.lastUpdateTS = r.lastUpdateTS.Add(-301 * time.Second)
 	r.lock.Unlock()
-	result, err = r.Reconcile(testContext, request)
-	if err != nil || result.RequeueAfter != 0 {
-		t.Fatalf("expired window must converge: result=%+v err=%v", result, err)
-	}
-	assertImage("dp:v2")
+	checkRollout(3) // expiry admits one host and starts a fresh window
+	cfg.UpdateWindow = 0
+	setConfig(t, cl, cfg)
+	checkRollout(8)
 }

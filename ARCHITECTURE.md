@@ -123,6 +123,25 @@ re-read ownership. Removed patch fields return to server defaults. Shared Servic
 read-before-write uses the direct API reader because the informer cache can miss
 a Service created earlier in the same reconcile.
 
+### Rollout limits
+
+`YanetConfig/config.spec.updateWindow` is measured in seconds and defaults to
+`0` (disabled). A positive value spaces updates to existing runtime Deployments
+on **different nodes**, across all `Yanet` objects handled by the leader. On the
+same node, multiple components can update together. The timer is in memory:
+one leader change can admit another node immediately. The next update does not
+wait for Pod readiness or traffic recovery.
+
+Set and verify the window **before** a shared image or template change. Both the
+window and `autoSync` are inputs to a reconcile plan; changes do not cancel a
+plan already being applied. Check the actual Deployments and traffic between
+batches if an explicit readiness gate is required.
+
+The window does not serialize creation, orphan removal, explicit credential
+drains or the separate policy writer. For example, reducing the NUMA count or
+removing nodes from a selector can delete Deployments across the fleet in a
+single pass. Stage topology changes separately from image updates.
+
 ## NUMA and configuration sources
 
 `components.controlplane.numa` explicitly sets the number of physical NUMA
