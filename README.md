@@ -33,7 +33,7 @@ After release publication, install into a cluster with the new CRDs:
 ```bash
 helm install yanet-operator \
   oci://ghcr.io/yanet-platform/charts/yanet-operator \
-  --version 4.3.0 \
+  --version 4.3.1 \
   --namespace yanet-system \
   --create-namespace
 ```
@@ -145,7 +145,7 @@ Terminating Pods do not count. `stop: true` freezes status too. Container state
 does not establish BGP advertisements or forwarding. `Available` and `Ready`
 describe reconciliation; see [rollout limits](ARCHITECTURE.md#rollout-limits).
 
-For an [upgrade from 4.2.x](release-notes/v4.3.0.md#upgrading-from-42x), sync
+For an [upgrade from 4.2.x](release-notes/v4.3.1.md#upgrading), sync
 the `yanets.yanet.yanet-platform.io` CRD in place before upgrading the controller.
 Helm does not update `crds/` on upgrade.
 
