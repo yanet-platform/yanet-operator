@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/yanet-platform/yanet-operator/internal/gatewayaccount"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/ssh"
-	"gopkg.in/yaml.v3"
 )
 
 // GatewayAccount is an explicitly authorized workload or local login and its RPC permissions.

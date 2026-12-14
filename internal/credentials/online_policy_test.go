@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/yanet-platform/yanet-operator/internal/credentials"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/ssh"
-	"gopkg.in/yaml.v3"
 )
 
 func TestOnlinePolicyDeliveryAndOfflineStartup(t *testing.T) {

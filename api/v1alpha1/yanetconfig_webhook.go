@@ -21,7 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"path"
+	posixpath "path"
 	"strings"
 	"time"
 
@@ -182,10 +182,10 @@ func validateConfigSources(components *ComponentsSpec) error {
 		if variants := source.VariantsSet(); variants != 1 {
 			return fmt.Errorf("%s must define exactly one of inline or hostPath, got %d", fieldPath, variants)
 		}
-		if source.HostPath != "" && !path.IsAbs(source.HostPath) {
+		if source.HostPath != "" && !posixpath.IsAbs(source.HostPath) {
 			return fmt.Errorf("%s.hostPath must be an absolute path", fieldPath)
 		}
-		if source.MountPath != "" && !path.IsAbs(source.MountPath) {
+		if source.MountPath != "" && !posixpath.IsAbs(source.MountPath) {
 			return fmt.Errorf("%s.mountPath must be an absolute path", fieldPath)
 		}
 		return nil

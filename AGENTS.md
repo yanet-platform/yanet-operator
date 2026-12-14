@@ -4,7 +4,7 @@ Read this file before changing code or running builds/tests.
 
 ## Build and test through Make + Docker
 
-Use the Go version pinned in `go.mod`, `Dockerfile` and `Makefile` (1.26.11).
+Use the Go version pinned in `go.mod` and `Dockerfile`. Make and CI read it from `go.mod`.
 Do not run `go build`, `go test` or `go vet` directly on the host.
 
 ```bash

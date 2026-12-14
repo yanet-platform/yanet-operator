@@ -34,13 +34,13 @@ OPERATOR_SDK_VERSION ?= v1.36.1
 IMG ?= controller:latest
 
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION = 1.35.0
+ENVTEST_K8S_VERSION = 1.37.0
 
 # CONTAINER_TOOL defines the container tool to be used for building images.
 CONTAINER_TOOL ?= docker
 
 # GO_VERSION defines the Go version used in Docker containers
-GO_VERSION ?= 1.26.11
+GO_VERSION ?= $(shell awk '$$1 == "go" {print $$2; exit}' go.mod)
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.
 SHELL = /usr/bin/env bash -o pipefail
@@ -142,12 +142,12 @@ test-docker-integration: ## Run integration tests in Docker container.
 
 .PHONY: lint
 lint: ## Run golangci-lint linter in Docker container.
-	$(call docker-go,go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest && \
+	$(call docker-go,go install $(GOLANGCI_LINT_PACKAGE)@$(GOLANGCI_LINT_VERSION) && \
 		GOFLAGS=-buildvcs=false /go/bin/golangci-lint run --timeout=5m)
 
 .PHONY: lint-fix
 lint-fix: ## Run golangci-lint linter and perform fixes in Docker container.
-	$(call docker-go,go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest && \
+	$(call docker-go,go install $(GOLANGCI_LINT_PACKAGE)@$(GOLANGCI_LINT_VERSION) && \
 		GOFLAGS=-buildvcs=false /go/bin/golangci-lint run --fix --timeout=5m)
 
 ##@ Build
@@ -219,10 +219,11 @@ ENVTEST ?= $(LOCALBIN)/setup-envtest-$(ENVTEST_VERSION)
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)
 
 ## Tool Versions
-KUSTOMIZE_VERSION ?= v5.8.1
-CONTROLLER_TOOLS_VERSION ?= v0.20.1
-ENVTEST_VERSION ?= release-0.23
-GOLANGCI_LINT_VERSION ?= v1.64.8
+KUSTOMIZE_VERSION ?= v5.8.3
+CONTROLLER_TOOLS_VERSION ?= v0.23.0
+ENVTEST_VERSION ?= v0.25.3
+GOLANGCI_LINT_VERSION ?= v2.16.0
+GOLANGCI_LINT_PACKAGE := github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
@@ -242,7 +243,7 @@ $(ENVTEST): $(LOCALBIN)
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
 $(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/cmd/golangci-lint,${GOLANGCI_LINT_VERSION})
+	$(call go-install-tool,$(GOLANGCI_LINT),$(GOLANGCI_LINT_PACKAGE),$(GOLANGCI_LINT_VERSION))
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary (ideally with version)

@@ -1,83 +1,69 @@
 # GolangCI-Lint configuration for yanet-operator
+version: "2"
 
 run:
   timeout: 5m
   tests: true
-  skip-dirs:
-    - vendor
-    - config
-    - hack
-    - bin
 
 linters:
+  # The standard set includes errcheck, govet, ineffassign, staticcheck
+  # (including the former gosimple checks), and unused.
   enable:
-    - errcheck      # Check error handling
-    - gosimple      # Simplify code
-    - govet         # Go vet
-    - ineffassign   # Detect ineffectual assignments
-    - staticcheck   # Static analysis
-    - unused        # Detect unused code
-    - gofmt         # Check formatting
-    - goimports     # Check imports
-    - misspell      # Check spelling
-    - revive        # Replacement for golint
-    - gosec         # Security checks
-    - unconvert     # Detect unnecessary conversions
-    - gocritic      # Code critique
-  
-  disable:
-    - typecheck     # Disabled due to potential issues with generated code
-
-linters-settings:
-  errcheck:
-    check-type-assertions: true
-    check-blank: true
-  
-  govet:
-    check-shadowing: true
-  
-  revive:
+    - misspell
+    - revive
+    - gosec
+    - unconvert
+    - gocritic
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    govet:
+      enable:
+        - shadow
+    staticcheck:
+      # Match v1's gosimple and staticcheck; v2 also bundles editor quick fixes.
+      checks: ["S*", "SA*"]
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+    gosec:
+      excludes:
+        - G404
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - performance
+        - style
+      disabled-checks:
+        - commentedOutCode
+        - ifElseChain
+        - hugeParam
+        - rangeValCopy
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+    paths:
+      - ^(vendor|config|hack|bin)/
+      - suite_test\.go$
     rules:
-      - name: exported
-        disabled: true  # Disabled for generated code
-  
-  gosec:
-    excludes:
-      - G404  # Weak random number generator (not critical for operator)
-  
-  gocritic:
-    enabled-tags:
-      - diagnostic
-      - performance
-      - style
-    disabled-checks:
-      - commentedOutCode
-      - ifElseChain
-      - hugeParam
-      - rangeValCopy
+      - path: _test\.go$
+        linters:
+          - errcheck
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  exclusions:
+    generated: lax
+    paths:
+      - ^(vendor|config|hack|bin)/
+      - suite_test\.go$
 
 issues:
-  exclude-rules:
-    # Exclude generated files
-    - path: zz_generated\.deepcopy\.go
-      linters:
-        - all
-    
-    # Exclude test files from some checks
-    - path: _test\.go
-      linters:
-        - errcheck
-        - gosec
-    
-    # Exclude suite_test.go (setup file)
-    - path: suite_test\.go
-      linters:
-        - all
-  
   max-issues-per-linter: 0
   max-same-issues: 0
-
-output:
-  format: colored-line-number
-  print-issued-lines: true
-  print-linter-name: true
